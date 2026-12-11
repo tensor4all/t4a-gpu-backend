@@ -47,8 +47,8 @@ fn limits_mirror_config() {
 #[cfg(feature = "gpu-tests")]
 #[test]
 fn two_runtimes_on_one_ordinal_have_distinct_domains_and_streams() {
-    let a = Domain::create(ContextHolder::open(0).unwrap(), &Config::default()).unwrap();
-    let b = Domain::create(ContextHolder::open(0).unwrap(), &Config::default()).unwrap();
+    let a = Domain::create(ContextHolder::open(0).unwrap(), &Config::default(), None).unwrap();
+    let b = Domain::create(ContextHolder::open(0).unwrap(), &Config::default(), None).unwrap();
     assert_ne!(a.id(), b.id());
     assert_ne!(a.stream() as usize, b.stream() as usize);
     assert!(!std::ptr::eq(a.stream(), b.stream()));
@@ -57,7 +57,7 @@ fn two_runtimes_on_one_ordinal_have_distinct_domains_and_streams() {
 #[cfg(feature = "gpu-tests")]
 #[test]
 fn pool_allocation_alignment_is_measured_not_assumed() {
-    let domain = Domain::create(ContextHolder::open(0).unwrap(), &Config::default()).unwrap();
+    let domain = Domain::create(ContextHolder::open(0).unwrap(), &Config::default(), None).unwrap();
     for alignment in [1usize, 16, 256, 4096] {
         let buffer = match domain.allocate(4096, alignment) {
             Ok(ptr) => ptr,
@@ -73,7 +73,7 @@ fn pool_allocation_alignment_is_measured_not_assumed() {
 #[cfg(feature = "gpu-tests")]
 #[test]
 fn last_drop_on_another_thread_releases_in_stream_order() {
-    let domain = Domain::create(ContextHolder::open(0).unwrap(), &Config::default()).unwrap();
+    let domain = Domain::create(ContextHolder::open(0).unwrap(), &Config::default(), None).unwrap();
     let ptr = domain.allocate(1024, 256).unwrap();
     {
         let owned = Alloc::new(ptr, 1024, Arc::clone(&domain));
@@ -89,7 +89,7 @@ fn last_drop_on_another_thread_releases_in_stream_order() {
 #[cfg(feature = "gpu-tests")]
 #[test]
 fn misaligned_requests_are_rejected_without_leaking() {
-    let domain = Domain::create(ContextHolder::open(0).unwrap(), &Config::default()).unwrap();
+    let domain = Domain::create(ContextHolder::open(0).unwrap(), &Config::default(), None).unwrap();
     // A non-power-of-two alignment is rejected before any CUDA allocation; above
     // 64 KiB the runtime also refuses rather than promising it (see Config docs).
     let _domain = domain;

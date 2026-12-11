@@ -39,6 +39,8 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod allocator;
+mod caching;
 mod compile;
 mod context;
 mod error;
@@ -49,6 +51,11 @@ mod retirement;
 mod runtime;
 mod transfer;
 
+pub use allocator::DeviceAllocator;
+pub use caching::{
+    CachingAllocator, CachingAllocatorStats, K_MIN_BLOCK_SIZE, K_MIN_LARGE_ALLOC, K_ROUND_LARGE,
+    K_SMALL_BUFFER, K_SMALL_SIZE, LARGE_SEGMENT_SIZE,
+};
 pub use compile::{
     artifact_dir_stats, clear_artifact_dir, compile, nvrtc_version, trim_artifact_dir, Artifact,
     ArtifactCache, ArtifactDirStats, CompileKey, CompileRequest, OutputKind,

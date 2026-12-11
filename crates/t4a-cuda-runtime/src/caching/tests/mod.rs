@@ -1,0 +1,368 @@
+//! Host-side tests of the caching allocator over a model of the driver's VMM and event calls.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+
+use super::*;
+
+const MIB: usize = 1 << 20;
+
+#[derive(Default)]
+struct Model {
+    log: Vec<String>,
+    next_va: u64,
+    next_handle: u64,
+    next_event: u64,
+    physical: usize,
+    physical_cap: usize,
+    handles: HashMap<u64, usize>,
+    /// Recorded events that have not completed, with their stream.
+    pending: HashMap<u64, u64>,
+    live_events: HashSet<u64>,
+}
+
+#[derive(Clone)]
+struct FakeDriver {
+    total: usize,
+    model: Arc<Mutex<Model>>,
+}
+
+impl FakeDriver {
+    fn new(total: usize, physical_cap: usize) -> Self {
+        Self {
+            total,
+            model: Arc::new(Mutex::new(Model {
+                next_va: 1 << 40,
+                next_handle: 1,
+                next_event: 1,
+                physical_cap,
+                ..Model::default()
+            })),
+        }
+    }
+
+    fn m(&self) -> std::sync::MutexGuard<'_, Model> {
+        self.model.lock().unwrap()
+    }
+
+    fn complete_all(&self) {
+        self.m().pending.clear();
+    }
+
+    fn take_log(&self) -> Vec<String> {
+        std::mem::take(&mut self.m().log)
+    }
+}
+
+impl Driver for FakeDriver {
+    fn total_global_mem(&self) -> usize {
+        self.total
+    }
+    fn address_reserve(&mut self, bytes: usize) -> Result<u64> {
+        let mut m = self.m();
+        let ptr = m.next_va;
+        m.next_va += (bytes as u64).next_multiple_of(1 << 30) + (1 << 30);
+        m.log.push(format!("reserve {bytes}"));
+        Ok(ptr)
+    }
+    fn address_free(&mut self, ptr: u64, bytes: usize) -> Result<()> {
+        self.m().log.push(format!("address_free {ptr:#x} {bytes}"));
+        Ok(())
+    }
+    fn mem_create(&mut self, bytes: usize) -> Result<Option<u64>> {
+        let mut m = self.m();
+        if m.physical + bytes > m.physical_cap {
+            m.log.push(format!("create {bytes} oom"));
+            return Ok(None);
+        }
+        m.physical += bytes;
+        let h = m.next_handle;
+        m.next_handle += 1;
+        m.handles.insert(h, bytes);
+        m.log.push(format!("create {bytes}"));
+        Ok(Some(h))
+    }
+    fn mem_release(&mut self, handle: u64) -> Result<()> {
+        let mut m = self.m();
+        let bytes = m.handles.remove(&handle).expect("live handle");
+        m.physical -= bytes;
+        m.log.push("release".into());
+        Ok(())
+    }
+    fn mem_map(&mut self, _ptr: u64, _bytes: usize, _handle: u64) -> Result<()> {
+        Ok(())
+    }
+    fn mem_unmap(&mut self, _ptr: u64, bytes: usize) -> Result<()> {
+        self.m().log.push(format!("unmap {bytes}"));
+        Ok(())
+    }
+    fn set_access(&mut self, _ptr: u64, _bytes: usize) -> Result<()> {
+        Ok(())
+    }
+    fn stream_synchronize(&mut self, stream: u64) -> Result<()> {
+        let mut m = self.m();
+        m.pending.retain(|_, s| *s != stream);
+        m.log.push(format!("stream_sync {stream}"));
+        Ok(())
+    }
+    fn event_create(&mut self) -> Result<u64> {
+        let mut m = self.m();
+        let e = m.next_event;
+        m.next_event += 1;
+        m.live_events.insert(e);
+        Ok(e)
+    }
+    fn event_record(&mut self, event: u64, stream: u64) -> Result<()> {
+        let mut m = self.m();
+        m.pending.insert(event, stream);
+        m.log.push(format!("event_record {stream}"));
+        Ok(())
+    }
+    fn event_query(&mut self, event: u64) -> Result<bool> {
+        Ok(!self.m().pending.contains_key(&event))
+    }
+    fn event_synchronize(&mut self, event: u64) -> Result<()> {
+        let mut m = self.m();
+        m.pending.remove(&event);
+        m.log.push("event_sync".into());
+        Ok(())
+    }
+    fn event_destroy(&mut self, event: u64) {
+        self.m().live_events.remove(&event);
+    }
+}
+
+fn allocator(total: usize, cap: usize) -> (CachingAllocator, FakeDriver) {
+    let driver = FakeDriver::new(total, cap);
+    (
+        CachingAllocator::with_driver(Box::new(driver.clone())),
+        driver,
+    )
+}
+
+fn free_blocks(a: &CachingAllocator, pool: usize) -> Vec<(u64, usize)> {
+    let state = a.lock();
+    state.pools[pool]
+        .blocks
+        .values()
+        .map(|&id| (state.b(id).ptr, state.b(id).size))
+        .collect()
+}
+
+#[test]
+fn torch_constants_and_rounding() {
+    assert_eq!(K_SMALL_BUFFER, 2 * MIB);
+    assert_eq!(K_SMALL_SIZE, MIB);
+    assert_eq!(K_MIN_LARGE_ALLOC, 10 * MIB);
+    assert_eq!(K_ROUND_LARGE, 2 * MIB);
+    assert_eq!(LARGE_SEGMENT_SIZE, 20 * MIB);
+    assert_eq!(State::round_size(0), 512);
+    assert_eq!(State::round_size(1), 512);
+    assert_eq!(State::round_size(512), 512);
+    assert_eq!(State::round_size(513), 1024);
+    assert_eq!(State::get_pool(MIB), SMALL);
+    assert_eq!(State::get_pool(MIB + 512), LARGE);
+    assert_eq!(State::get_allocation_size(MIB), 2 * MIB);
+    assert_eq!(State::get_allocation_size(10 * MIB - 512), 20 * MIB);
+    assert_eq!(State::get_allocation_size(10 * MIB + 1), 12 * MIB);
+}
+
+#[test]
+fn small_requests_split_one_two_mib_page() {
+    let (a, d) = allocator(64 * MIB, 64 * MIB);
+    let p = a.malloc(100, 1).unwrap();
+    let q = a.malloc(100, 1).unwrap();
+    assert_eq!(p % 512, 0);
+    assert_eq!(q, p + 512);
+    let stats = a.stats();
+    assert_eq!(stats.allocated_bytes, 1024);
+    assert_eq!(stats.reserved_bytes, 2 * MIB as u64);
+    assert_eq!(stats.segments, 1);
+    // The 2 MiB page is mapped once; the rest of the reservation stays unmapped.
+    let log = d.take_log();
+    assert_eq!(log.iter().filter(|l| l.starts_with("create")).count(), 1);
+    assert_eq!(log[0], format!("reserve {}", 72 * MIB));
+}
+
+#[test]
+fn best_fit_picks_smallest_sufficient_block_of_the_stream() {
+    let (a, _) = allocator(64 * MIB, 64 * MIB);
+    let big = a.malloc(4096, 1).unwrap();
+    let _sep1 = a.malloc(512, 1).unwrap();
+    let small = a.malloc(2048, 1).unwrap();
+    let _sep2 = a.malloc(512, 1).unwrap();
+    a.free_ptr(big).unwrap();
+    a.free_ptr(small).unwrap();
+    assert_eq!(a.malloc(2048, 1).unwrap(), small);
+    assert_eq!(a.malloc(1024, 1).unwrap(), big);
+}
+
+#[test]
+fn freed_neighbours_coalesce() {
+    let (a, _) = allocator(64 * MIB, 64 * MIB);
+    let x = a.malloc(1024, 1).unwrap();
+    let y = a.malloc(1024, 1).unwrap();
+    let z = a.malloc(1024, 1).unwrap();
+    a.free_ptr(x).unwrap();
+    a.free_ptr(z).unwrap();
+    assert_eq!(free_blocks(&a, SMALL).len(), 2);
+    a.free_ptr(y).unwrap();
+    assert_eq!(free_blocks(&a, SMALL), vec![(x, 2 * MIB)]);
+    assert_eq!(a.stats().allocated_bytes, 0);
+    assert_eq!(a.stats().active_bytes, 0);
+}
+
+#[test]
+fn large_segment_grows_in_place() {
+    let (a, _) = allocator(256 * MIB, 256 * MIB);
+    let p = a.malloc(3 * MIB, 1).unwrap();
+    assert_eq!(a.stats().reserved_bytes, 20 * MIB as u64);
+    let q = a.malloc(15 * MIB, 1).unwrap();
+    assert_eq!(q, p + 3 * MIB as u64);
+    // 2 MiB left mapped; 5 MiB needs one more 20 MiB page appended right after it.
+    let r = a.malloc(5 * MIB, 1).unwrap();
+    assert_eq!(r, p + 18 * MIB as u64);
+    let stats = a.stats();
+    assert_eq!(stats.reserved_bytes, 40 * MIB as u64);
+    assert_eq!(stats.segments, 1);
+}
+
+#[test]
+fn blocks_are_reused_only_by_their_stream() {
+    let (a, _) = allocator(64 * MIB, 64 * MIB);
+    let p = a.malloc(4096, 1).unwrap();
+    a.free_ptr(p).unwrap();
+    let q = a.malloc(4096, 2).unwrap();
+    assert_ne!(q, p);
+    assert_eq!(a.stats().segments, 2);
+    assert_eq!(a.malloc(4096, 1).unwrap(), p);
+}
+
+#[test]
+fn recorded_stream_delays_reuse_until_its_event_completes() {
+    let (a, d) = allocator(64 * MIB, 64 * MIB);
+    let p = a.malloc(4096, 1).unwrap();
+    a.record_stream(p, 1).unwrap(); // the allocation stream is ignored
+    a.record_stream(p, 7).unwrap();
+    a.free_ptr(p).unwrap();
+    assert!(d.take_log().contains(&"event_record 7".to_string()));
+    assert_eq!(a.stats().active_bytes, 4096);
+    // Event pending: the block is not reusable, even by its own stream.
+    let q = a.malloc(4096, 1).unwrap();
+    assert_ne!(q, p);
+    a.free_ptr(q).unwrap();
+    d.complete_all();
+    // process_events at the start of malloc returns the block to the pool.
+    let r = a.malloc(4096, 1).unwrap();
+    assert_eq!(r, p);
+    assert_eq!(a.stats().active_bytes, 4096);
+}
+
+#[test]
+fn oom_releases_cache_in_torch_order_then_retries_once() {
+    // Physical memory for exactly two large pages.
+    let (a, d) = allocator(256 * MIB, 40 * MIB);
+    let cached = a.malloc(20 * MIB, 1).unwrap();
+    let waiting = a.malloc(2 * MIB, 3).unwrap();
+    a.record_stream(waiting, 9).unwrap();
+    a.free_ptr(cached).unwrap();
+    a.free_ptr(waiting).unwrap();
+    d.take_log();
+    // Stream 2 needs one 20 MiB page: none is left until the cache is released.
+    let p = a.malloc(19 * MIB, 2).unwrap();
+    assert_ne!(p, 0);
+    let log = d.take_log();
+    let first_oom = log.iter().position(|l| l.ends_with("oom")).unwrap();
+    let event_sync = log.iter().position(|l| l == "event_sync").unwrap();
+    let stream_sync = log
+        .iter()
+        .position(|l| l.starts_with("stream_sync"))
+        .unwrap();
+    let unmap = log.iter().position(|l| l.starts_with("unmap")).unwrap();
+    let address_free = log
+        .iter()
+        .position(|l| l.starts_with("address_free"))
+        .unwrap();
+    let last_create = log
+        .iter()
+        .rposition(|l| l == &format!("create {}", 20 * MIB))
+        .unwrap();
+    assert!(first_oom < event_sync, "{log:?}");
+    assert!(event_sync < stream_sync, "{log:?}");
+    assert!(stream_sync < unmap, "{log:?}");
+    assert!(unmap < address_free, "{log:?}");
+    assert!(address_free < last_create, "{log:?}");
+    let stats = a.stats();
+    assert_eq!(stats.num_alloc_retries, 1);
+    assert_eq!(stats.num_sync_all_streams, 1);
+    assert_eq!(stats.num_ooms, 0);
+    assert_eq!(stats.reserved_bytes, 20 * MIB as u64);
+    assert_eq!(stats.segments, 1);
+}
+
+#[test]
+fn oom_after_the_retry_is_reported() {
+    let (a, _) = allocator(256 * MIB, 40 * MIB);
+    let _held = a.malloc(20 * MIB, 1).unwrap();
+    match a.malloc(30 * MIB, 1) {
+        Err(Error::OutOfMemory { bytes }) => assert_eq!(bytes, 30 * MIB),
+        other => panic!("expected OutOfMemory, got {other:?}"),
+    }
+    let stats = a.stats();
+    assert_eq!(stats.num_ooms, 1);
+    assert_eq!(stats.num_alloc_retries, 1);
+    assert_eq!(stats.reserved_bytes, 20 * MIB as u64);
+}
+
+#[test]
+fn request_larger_than_a_segment_reserve_is_out_of_memory() {
+    let (a, _) = allocator(16 * MIB, 1 << 40);
+    assert!(matches!(
+        a.malloc(64 * MIB, 1),
+        Err(Error::OutOfMemory { .. })
+    ));
+}
+
+#[test]
+fn empty_cache_returns_every_page_and_segment() {
+    let (a, d) = allocator(64 * MIB, 64 * MIB);
+    let p = a.malloc(4096, 1).unwrap();
+    let q = a.malloc(3 * MIB, 1).unwrap();
+    a.free_ptr(p).unwrap();
+    a.free_ptr(q).unwrap();
+    a.empty_cache().unwrap();
+    let stats = a.stats();
+    assert_eq!(stats.reserved_bytes, 0);
+    assert_eq!(stats.segments, 0);
+    assert_eq!(d.m().physical, 0);
+}
+
+#[test]
+fn empty_cache_keeps_pages_of_live_blocks() {
+    let (a, _) = allocator(64 * MIB, 64 * MIB);
+    let p = a.malloc(4096, 1).unwrap();
+    let q = a.malloc(3 * MIB, 1).unwrap();
+    a.free_ptr(q).unwrap();
+    a.empty_cache().unwrap();
+    let stats = a.stats();
+    assert_eq!(stats.reserved_bytes, 2 * MIB as u64);
+    assert_eq!(stats.segments, 1);
+    a.free_ptr(p).unwrap();
+}
+
+#[test]
+fn hook_contract() {
+    let (a, _) = allocator(64 * MIB, 64 * MIB);
+    assert!(matches!(
+        DeviceAllocator::allocate(&a, 64, 1024, 1),
+        Err(Error::Unsupported { .. })
+    ));
+    let p = DeviceAllocator::allocate(&a, 64, 512, 1).unwrap();
+    assert_eq!(p % 512, 0);
+    assert_eq!(a.usage(), (512, 2 * MIB as u64));
+    DeviceAllocator::free(&a, p, 64, 1);
+    assert_eq!(a.usage(), (0, 2 * MIB as u64));
+    DeviceAllocator::close(&a);
+    assert_eq!(a.usage(), (0, 0));
+    assert!(matches!(a.free_ptr(p), Err(Error::InvalidArgument { .. })));
+}
