@@ -459,8 +459,8 @@ impl ExpandableSegment {
                     })
                 }
                 None => {
-                    for j in begin..i {
-                        let h = self.handles[j].take().expect("created above");
+                    for slot in self.handles.iter_mut().take(i).skip(begin) {
+                        let h = slot.take().expect("created above");
                         driver.mem_release(h.handle)?;
                     }
                     self.trim_handles();
