@@ -14,7 +14,7 @@ use cudarc::driver::sys;
 
 use crate::error::{Error, Result};
 use crate::kernel::{self, Arg, BoundFunction, LaunchConfig};
-use crate::memory::{check_span, Alloc, Buffer, Domain};
+use crate::memory::{check_span, Alloc, Buffer, Domain, UninitBuffer};
 use crate::retirement::Admission;
 
 /// A resource registered for the duration of a raw scope.
@@ -73,6 +73,26 @@ impl RawScope<'_> {
         Ok(pointer as u64)
     }
 
+    /// Allocate `bytes` uninitialised bytes in this scope's domain.
+    ///
+    /// The allocation belongs to the domain, not to the scope: it lives until its last handle
+    /// drops, so a caller that keeps the returned buffer across the closure keeps it across the
+    /// closure's completion too. No zero fill is enqueued; convert it with
+    /// [`UninitBuffer::assume_init`] only after every byte has been written on this scope's
+    /// stream, or retain it as scratch without initialising it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] for a zero or non-power-of-two `alignment`,
+    /// [`Error::Unsupported`] for an alignment above 64 KiB or that the allocator cannot satisfy,
+    /// [`Error::OutOfMemory`], and [`Error::Broken`] after an earlier unrecoverable failure.
+    pub fn alloc_uninit(&self, bytes: usize, alignment: usize) -> Result<UninitBuffer> {
+        crate::runtime::validate_alignment(alignment)?;
+        let pointer = self.domain.allocate(bytes, alignment)?;
+        let alloc = Alloc::new(pointer, bytes, self.domain.clone());
+        Ok(UninitBuffer::from_parts(alloc, bytes, alignment))
+    }
+
     /// Allocate `bytes` zero-filled bytes in this scope's domain.
     ///
     /// The allocation belongs to the domain, not to the scope: it lives until its last handle
@@ -98,6 +118,18 @@ impl RawScope<'_> {
         Ok(buffer)
     }
 
+    fn register_alloc(&self, alloc: &Alloc) -> Result<u64> {
+        if !Arc::ptr_eq(alloc.domain(), self.domain) {
+            return Err(Error::ForeignDomain);
+        }
+        let pointer = alloc.ptr() as usize;
+        let mut registered = self.registered.borrow_mut();
+        if !registered.contains(&pointer) {
+            registered.push(pointer);
+        }
+        Ok(pointer as u64)
+    }
+
     /// Register `buffer` with this scope and return its device pointer.
     ///
     /// A caller that only learns which allocation it will address *inside* the scope — a vendor
@@ -109,15 +141,21 @@ impl RawScope<'_> {
     ///
     /// [`Error::ForeignDomain`] for a buffer of another runtime.
     pub fn register(&self, buffer: &Buffer) -> Result<u64> {
-        if !Arc::ptr_eq(buffer.alloc().domain(), self.domain) {
-            return Err(Error::ForeignDomain);
-        }
-        let pointer = buffer.device_ptr() as usize;
-        let mut registered = self.registered.borrow_mut();
-        if !registered.contains(&pointer) {
-            registered.push(pointer);
-        }
-        Ok(pointer as u64)
+        self.register_alloc(buffer.alloc())
+    }
+
+    /// Register an uninitialised `buffer` with this scope and return its device pointer.
+    ///
+    /// Mirrors [`RawScope::register`] for an [`UninitBuffer`] allocated inside or outside the
+    /// scope. The registration is idempotent and performs the same domain check. After `buffer`
+    /// is converted with [`UninitBuffer::assume_init`], the resulting [`Buffer`] shares the same
+    /// registered device pointer.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ForeignDomain`] for a buffer of another runtime.
+    pub fn register_uninit(&self, buffer: &UninitBuffer) -> Result<u64> {
+        self.register_alloc(buffer.alloc())
     }
 
     /// Device pointer of a checked `offset..offset + len` span of a registered

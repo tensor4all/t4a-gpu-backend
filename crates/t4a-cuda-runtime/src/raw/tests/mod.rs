@@ -1,5 +1,119 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+
+use crate::allocator::DeviceAllocator;
+
 #[allow(unused_imports)]
 use super::*;
+
+struct BumpAllocator {
+    next: AtomicU64,
+    freed: Mutex<Vec<(u64, usize, u64)>>,
+}
+
+impl BumpAllocator {
+    fn new(base: u64) -> Self {
+        Self {
+            next: AtomicU64::new(base),
+            freed: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+// SAFETY: host unit test double; returned addresses are synthetic and never dereferenced on a GPU.
+unsafe impl DeviceAllocator for BumpAllocator {
+    fn allocate(&self, bytes: usize, alignment: usize, _stream: u64) -> Result<u64> {
+        let align = alignment.max(1) as u64;
+        let current = self.next.load(Ordering::Relaxed);
+        let aligned = (current + align - 1) & !(align - 1);
+        let end = aligned + (bytes.max(1) as u64);
+        self.next.store(end, Ordering::Relaxed);
+        Ok(aligned)
+    }
+
+    fn free(&self, ptr: u64, bytes: usize, stream: u64) {
+        self.freed.lock().unwrap().push((ptr, bytes, stream));
+    }
+
+    fn usage(&self) -> (u64, u64) {
+        (0, 0)
+    }
+
+    fn close(&self) {}
+}
+
+#[test]
+fn registering_another_domains_uninit_buffer_is_refused() {
+    let first = Domain::stub_for_test(Arc::new(BumpAllocator::new(0x1000)));
+    let second = Domain::stub_for_test(Arc::new(BumpAllocator::new(0x2000)));
+    // SAFETY: stub domains use the synthetic allocator and issue no CUDA calls.
+    let foreign = unsafe {
+        with_raw(&second, Vec::new(), |raw| {
+            raw.alloc_uninit(64, 256).unwrap()
+        })
+        .unwrap()
+    };
+    // SAFETY: the closure issues no CUDA call; it only asks to register another domain's buffer.
+    let outcome = unsafe { with_raw(&first, Vec::new(), |raw| raw.register_uninit(&foreign)) };
+    assert!(
+        matches!(outcome, Ok(Err(Error::ForeignDomain))),
+        "expected a foreign-domain refusal, got {outcome:?}"
+    );
+}
+
+#[test]
+fn raw_scope_alloc_uninit_and_register_uninit_account_without_zero_fill() {
+    let allocator = Arc::new(BumpAllocator::new(0x4000));
+    let domain = Domain::stub_for_test(allocator.clone());
+    // SAFETY: stub domain uses the synthetic allocator and issues no CUDA calls.
+    let (ptr, buffer) = unsafe {
+        with_raw(&domain, Vec::new(), |raw| {
+            assert!(matches!(
+                raw.alloc_uninit(64, 0),
+                Err(Error::InvalidArgument { .. })
+            ));
+            assert!(matches!(
+                raw.alloc_uninit(64, 3),
+                Err(Error::InvalidArgument { .. })
+            ));
+            assert!(matches!(
+                raw.alloc_uninit(64, 1 << 20),
+                Err(Error::Unsupported { .. })
+            ));
+
+            let empty = raw.alloc_uninit(0, 256).unwrap();
+            assert!(empty.is_empty());
+            assert_eq!(raw.register_uninit(&empty).unwrap(), 0);
+
+            let uninit = raw.alloc_uninit(128, 256).unwrap();
+            assert_eq!(uninit.len(), 128);
+            assert_eq!(uninit.domain_id(), domain.id());
+            let ptr = raw.register_uninit(&uninit).unwrap();
+            assert_eq!(ptr, 0x4000);
+            // Registration is idempotent.
+            assert_eq!(raw.register_uninit(&uninit).unwrap(), ptr);
+
+            // Converting to `Buffer` preserves the registered pointer.
+            let init = uninit.assume_init();
+            assert_eq!(init.alignment(), 256);
+            assert_eq!(raw.device_ptr(&init).unwrap(), ptr);
+            (ptr, init)
+        })
+        .unwrap()
+    };
+
+    let stats = domain.stats();
+    assert_eq!(stats.live_allocations, 1);
+    assert_eq!(stats.live_bytes, 128);
+    assert_eq!(stats.retirement.allocations, 1);
+    assert_eq!(stats.retirement.zero_fills, 0);
+
+    drop(buffer);
+    let after_drop = domain.stats();
+    assert_eq!(after_drop.live_allocations, 0);
+    assert_eq!(after_drop.live_bytes, 0);
+    assert_eq!(*allocator.freed.lock().unwrap(), vec![(ptr, 128, 0)]);
+}
 
 #[cfg(feature = "gpu-tests")]
 #[test]
@@ -86,6 +200,22 @@ fn registering_another_runtimes_buffer_is_refused() {
     let foreign = second.alloc_zeroed(64, 256).unwrap();
     // SAFETY: the closure issues no CUDA call; it only asks to register another runtime's buffer.
     let outcome = unsafe { first.with_raw(Vec::new(), |raw| raw.register(&foreign)) };
+    assert!(
+        matches!(outcome, Ok(Err(crate::Error::ForeignDomain))),
+        "expected a foreign-domain refusal, got {outcome:?}"
+    );
+    first.synchronize().unwrap();
+    second.synchronize().unwrap();
+}
+
+#[cfg(feature = "gpu-tests")]
+#[test]
+fn registering_another_runtimes_uninit_buffer_is_refused() {
+    let mut first = crate::Runtime::open(0, crate::Config::default()).unwrap();
+    let mut second = crate::Runtime::open(0, crate::Config::default()).unwrap();
+    let foreign = second.alloc_uninit(64, 256).unwrap();
+    // SAFETY: the closure issues no CUDA call; it only asks to register another runtime's buffer.
+    let outcome = unsafe { first.with_raw(Vec::new(), |raw| raw.register_uninit(&foreign)) };
     assert!(
         matches!(outcome, Ok(Err(crate::Error::ForeignDomain))),
         "expected a foreign-domain refusal, got {outcome:?}"
