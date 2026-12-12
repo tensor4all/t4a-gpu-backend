@@ -1204,11 +1204,22 @@ impl State {
 
     /// `insert_events`: record an event on every stream that used the block.
     fn insert_events(&mut self, block: BlockId) -> Result<()> {
-        let streams = std::mem::take(&mut self.bm(block).stream_uses);
-        for stream in streams {
-            let event = self.get_event()?;
+        let mut streams = std::mem::take(&mut self.bm(block).stream_uses).into_iter();
+        while let Some(stream) = streams.next() {
+            let event = match self.get_event() {
+                Ok(event) => event,
+                Err(error) => {
+                    let uses = &mut self.bm(block).stream_uses;
+                    uses.insert(stream);
+                    uses.extend(streams);
+                    return Err(error);
+                }
+            };
             if let Err(error) = self.driver.event_record(event, stream) {
                 self.event_pool.push(event);
+                let uses = &mut self.bm(block).stream_uses;
+                uses.insert(stream);
+                uses.extend(streams);
                 return Err(error);
             }
             self.bm(block).event_count += 1;
@@ -1244,9 +1255,12 @@ impl State {
             .expect("queue")
             .pop_front();
         self.event_pool.push(event);
-        let b = self.bm(block);
-        b.event_count -= 1;
-        if b.event_count == 0 {
+        let ready = {
+            let b = self.bm(block);
+            b.event_count -= 1;
+            b.event_count == 0 && b.stream_uses.is_empty()
+        };
+        if ready {
             self.free_block(block);
         }
     }
