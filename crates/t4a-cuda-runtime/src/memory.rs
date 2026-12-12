@@ -119,7 +119,8 @@ pub struct Stats {
     pub ordinal: usize,
     /// Allocation-domain identity; distinct for every opened runtime.
     pub domain_id: u64,
-    /// Identity of this runtime's explicit memory pool.
+    /// Identity of this runtime's explicit memory pool, or `0` for a runtime opened with
+    /// [`crate::Runtime::open_with_allocator`].
     pub pool_id: u64,
     /// Live device allocations.
     pub live_allocations: usize,
@@ -314,25 +315,24 @@ impl Domain {
         }
         let _scope = self.scope()?;
         let ptr = match &self.allocator {
-            Some(allocator) => allocator.allocate(bytes, alignment, self.stream as usize as u64)?,
+            Some(allocator) => allocate_from_hook(
+                allocator.as_ref(),
+                bytes,
+                alignment,
+                self.stream as usize as u64,
+            )?,
             // SAFETY: pool and stream belong to this domain and are alive.
-            None => unsafe { drv::mem_pool::alloc_async(self.pool, bytes, self.stream) }
-                .map_err(|e| Error::from_alloc(bytes, "cuMemAllocFromPoolAsync", e))?,
-        };
-        if alignment > 1 && (ptr as usize) % alignment != 0 {
-            // Never expose a misaligned buffer; return the memory where it came from.
-            match &self.allocator {
-                Some(allocator) => allocator.free(ptr, bytes, self.stream as usize as u64),
-                // SAFETY: the allocation was just created on this stream.
-                None => unsafe {
-                    let _ = drv::free_async(ptr, self.stream);
-                },
+            None => {
+                let ptr = unsafe { drv::mem_pool::alloc_async(self.pool, bytes, self.stream) }
+                    .map_err(|e| Error::from_alloc(bytes, "cuMemAllocFromPoolAsync", e))?;
+                check_allocated_ptr(ptr, alignment, || {
+                    // SAFETY: the allocation was just created on this stream.
+                    unsafe {
+                        let _ = drv::free_async(ptr, self.stream);
+                    }
+                })?
             }
-            return Err(Error::unsupported(format!(
-                "pool allocation is {} but {alignment} alignment was requested",
-                ptr % alignment as u64
-            )));
-        }
+        };
         self.retirement().note_allocation();
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.live_allocations += 1;
@@ -555,8 +555,38 @@ unsafe fn create_pool(ordinal: usize) -> Result<sys::CUmemoryPool> {
         reserved: [0; 54],
     };
     // SAFETY: `props` is fully initialised for the bound CUDA version.
-    // SAFETY: `props` is fully initialised for the bound CUDA version.
     unsafe { drv::mem_pool::create(&props) }.map_err(Error::driver("cuMemPoolCreate"))
+}
+
+fn allocate_from_hook(
+    allocator: &dyn DeviceAllocator,
+    bytes: usize,
+    alignment: usize,
+    stream: u64,
+) -> Result<sys::CUdeviceptr> {
+    let ptr = allocator.allocate(bytes, alignment, stream)?;
+    check_allocated_ptr(ptr, alignment, || allocator.free(ptr, bytes, stream))
+}
+
+fn check_allocated_ptr(
+    ptr: sys::CUdeviceptr,
+    alignment: usize,
+    on_misaligned: impl FnOnce(),
+) -> Result<sys::CUdeviceptr> {
+    if ptr == 0 {
+        return Err(Error::invalid(
+            "allocator returned a null device pointer for a non-empty allocation",
+        ));
+    }
+    if alignment > 1 && (ptr as usize) % alignment != 0 {
+        // Never expose a misaligned buffer; return the memory where it came from.
+        on_misaligned();
+        return Err(Error::unsupported(format!(
+            "pool allocation is {} but {alignment} alignment was requested",
+            ptr % alignment as u64
+        )));
+    }
+    Ok(ptr)
 }
 
 /// The allocation behind a buffer, freed in stream order when dropped.

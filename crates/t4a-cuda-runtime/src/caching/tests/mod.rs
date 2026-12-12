@@ -49,6 +49,10 @@ impl FakeDriver {
         self.m().pending.clear();
     }
 
+    fn complete_stream(&self, stream: u64) {
+        self.m().pending.retain(|_, s| *s != stream);
+    }
+
     fn take_log(&self) -> Vec<String> {
         std::mem::take(&mut self.m().log)
     }
@@ -365,4 +369,81 @@ fn hook_contract() {
     DeviceAllocator::close(&a);
     assert_eq!(a.usage(), (0, 0));
     assert!(matches!(a.free_ptr(p), Err(Error::InvalidArgument { .. })));
+}
+
+#[test]
+fn insert_events_records_one_event_per_stream() {
+    let (a, d) = allocator(64 * MIB, 64 * MIB);
+    let p = a.malloc(4096, 1).unwrap();
+    // Duplicate streams and the allocation stream itself must not record extra events.
+    a.record_stream(p, 1).unwrap();
+    a.record_stream(p, 9).unwrap();
+    a.record_stream(p, 7).unwrap();
+    a.record_stream(p, 7).unwrap();
+    d.take_log();
+    a.free_ptr(p).unwrap();
+    assert_eq!(
+        d.take_log(),
+        vec!["event_record 7".to_string(), "event_record 9".to_string()]
+    );
+    assert_eq!(d.m().live_events.len(), 2);
+    assert_eq!(a.stats().allocated_bytes, 0);
+    assert_eq!(a.stats().active_bytes, 4096);
+
+    // Completing only one recorded stream leaves the block active until the other completes too.
+    d.complete_stream(7);
+    let q = a.malloc(4096, 1).unwrap();
+    assert_ne!(q, p);
+    assert_eq!(a.stats().active_bytes, 8192);
+    a.free_ptr(q).unwrap();
+
+    // Completing the second stream retires the last event and makes `p` reusable.
+    d.complete_stream(9);
+    let r = a.malloc(4096, 1).unwrap();
+    assert_eq!(r, p);
+    assert_eq!(a.stats().active_bytes, 4096);
+}
+
+#[test]
+fn equal_size_tie_break_orders_by_key_and_prefers_non_expandable() {
+    // 1. Two equal-sized free blocks in the same segment with no unmapped neighbour:
+    //    `SizeKey = (stream, size, registration_counter, ptr)` picks the lower address
+    //    regardless of free order.
+    let (a, _) = allocator(64 * MIB, 64 * MIB);
+    let first = a.malloc(4096, 1).unwrap();
+    let _sep1 = a.malloc(512, 1).unwrap();
+    let second = a.malloc(4096, 1).unwrap();
+    let _sep2 = a.malloc(512, 1).unwrap();
+    assert!(first < second);
+    a.free_ptr(second).unwrap();
+    a.free_ptr(first).unwrap();
+    assert_eq!(a.malloc(4096, 1).unwrap(), first);
+    assert_eq!(a.malloc(4096, 1).unwrap(), second);
+
+    // 2. Two equal-sized free blocks where the lower-address block borders an unmapped hole:
+    //    `get_free_block`'s expandable-size walk prefers the non-expandable block so the
+    //    expandable one stays free to grow into the unmapped range.
+    let (a, _) = allocator(64 * MIB, 64 * MIB);
+    let _p0a = a.malloc(MIB, 1).unwrap();
+    let p0b = a.malloc(MIB, 1).unwrap();
+    let p1a = a.malloc(MIB, 1).unwrap();
+    let p1b = a.malloc(MIB, 1).unwrap();
+    let _p2a = a.malloc(512 * 1024, 1).unwrap();
+    let p2mid = a.malloc(MIB, 1).unwrap();
+    let _p2c = a.malloc(512 * 1024, 1).unwrap();
+
+    // Free [1 MiB..4 MiB] and unmap the middle 2 MiB page [2 MiB..4 MiB].
+    a.free_ptr(p0b).unwrap();
+    a.free_ptr(p1a).unwrap();
+    a.free_ptr(p1b).unwrap();
+    a.empty_cache().unwrap();
+
+    // Now free `p2mid` (1 MiB, bounded on both sides by live blocks).
+    a.free_ptr(p2mid).unwrap();
+    assert!(p0b < p2mid);
+    assert_eq!(free_blocks(&a, SMALL), vec![(p0b, MIB), (p2mid, MIB)]);
+
+    // `p0b` has expandable size 3 MiB vs `p2mid`'s 1 MiB, so `p2mid` wins the tie.
+    assert_eq!(a.malloc(MIB, 1).unwrap(), p2mid);
+    assert_eq!(a.malloc(MIB, 1).unwrap(), p0b);
 }

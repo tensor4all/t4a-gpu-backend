@@ -56,6 +56,11 @@ impl Runtime {
     /// [`Runtime::trim_pool`] does nothing, and [`DeviceAllocator::close`] is called once the
     /// domain's stream drained at teardown. Several runtimes may share one allocator.
     ///
+    /// `allocator` must hand out device memory belonging to `ordinal`. The [`DeviceAllocator`]
+    /// trait cannot express a device ordinal, so passing an allocator opened for another device
+    /// (for example [`crate::CachingAllocator::new`]`(1)` with `open_with_allocator(0, ..)`) is
+    /// not checked and would hand memory from the wrong device to this runtime's stream.
+    ///
     /// # Errors
     ///
     /// As [`Runtime::open`].

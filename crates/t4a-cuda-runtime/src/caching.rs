@@ -388,12 +388,12 @@ struct Handle {
 }
 
 /// `ExpandableSegment`.
+// Torch also keeps `mapped_size` here for segment reporting; this port does not need it.
 struct ExpandableSegment {
     stream: u64,
     ptr: u64,
     segment_size: usize,
     max_handles: usize,
-    mapped_size: usize,
     handles: Vec<Option<Handle>>,
 }
 
@@ -410,7 +410,6 @@ impl ExpandableSegment {
             ptr,
             segment_size,
             max_handles,
-            mapped_size: 0,
             handles: Vec::new(),
         })
     }
@@ -483,7 +482,6 @@ impl ExpandableSegment {
             });
         }
         self.unmap_handles(driver, begin, end)?;
-        self.mapped_size -= (end - begin) * self.segment_size;
         Ok(self.range_from_handles(begin, end))
     }
 
@@ -500,7 +498,6 @@ impl ExpandableSegment {
             driver.mem_map(addr, self.segment_size, handle.handle)?;
             handle.mapped = true;
         }
-        self.mapped_size += (end - begin) * self.segment_size;
         let range = self.range_from_handles(begin, end);
         driver.set_access(range.ptr, range.size)
     }
@@ -580,8 +577,8 @@ struct State {
     cuda_events: BTreeMap<u64, VecDeque<(u64, BlockId)>>,
     /// `EventPool`: idle events for reuse.
     event_pool: Vec<u64>,
-    /// `total_allocated_memory`.
-    total_allocated_memory: usize,
+    // Torch also keeps `total_allocated_memory` for memory-fraction / GC limits (D2, not ported);
+    // `stats.reserved_bytes` tracks the same total.
     stats: CachingAllocatorStats,
 }
 
@@ -598,7 +595,6 @@ impl State {
             active_blocks: HashSet::new(),
             cuda_events: BTreeMap::new(),
             event_pool: Vec::new(),
-            total_allocated_memory: 0,
             stats: CachingAllocatorStats::default(),
         }
     }
@@ -950,7 +946,6 @@ impl State {
         self.try_merge_blocks(block, next);
         self.insert_unmapped(block);
 
-        self.total_allocated_memory -= unmapped.size;
         self.stats.reserved_bytes -= unmapped.size as u64;
         self.stats.num_device_free += 1;
         Ok(())
@@ -1069,7 +1064,6 @@ impl State {
 
         self.insert_into_blocks(to_map);
 
-        self.total_allocated_memory += mapped_range.size;
         self.stats.reserved_bytes += mapped_range.size as u64;
         self.stats.num_device_alloc += 1;
         Ok(true)
@@ -1421,6 +1415,13 @@ unsafe impl DeviceAllocator for CachingAllocator {
         (stats.allocated_bytes, stats.reserved_bytes)
     }
 
+    /// Calls [`CachingAllocator::empty_cache`], unmapping the cached free pages of *every* stream
+    /// of a shared allocator and calling `cuStreamSynchronize` on those other runtimes' streams
+    /// before unmapping (see `ExpandableSegment::unmap_handles`).
+    ///
+    /// One runtime's teardown therefore host-blocks the streams of other runtimes sharing this
+    /// allocator, while still-live allocations remain mapped. This is intended so no segment
+    /// outlives a stream its domain is about to destroy.
     fn close(&self) {
         // The domain destroys its stream next; segments synchronise their stream when they
         // unmap, so none may outlive it.

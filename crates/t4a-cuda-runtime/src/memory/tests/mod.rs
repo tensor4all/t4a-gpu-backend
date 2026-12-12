@@ -44,6 +44,56 @@ fn limits_mirror_config() {
     assert_eq!(limits.max_chunk_bytes, config.max_chunk_bytes);
 }
 
+struct FixedPtrAllocator {
+    ptr: u64,
+    freed: Mutex<Vec<(u64, usize, u64)>>,
+}
+
+impl FixedPtrAllocator {
+    fn new(ptr: u64) -> Self {
+        Self {
+            ptr,
+            freed: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+// SAFETY: host unit test double; the returned pointer is never dereferenced on a device.
+unsafe impl DeviceAllocator for FixedPtrAllocator {
+    fn allocate(&self, _bytes: usize, _alignment: usize, _stream: u64) -> Result<u64> {
+        Ok(self.ptr)
+    }
+
+    fn free(&self, ptr: u64, bytes: usize, stream: u64) {
+        self.freed.lock().unwrap().push((ptr, bytes, stream));
+    }
+
+    fn usage(&self) -> (u64, u64) {
+        (0, 0)
+    }
+
+    fn close(&self) {}
+}
+
+#[test]
+fn hook_zero_pointer_is_rejected_with_typed_error() {
+    let allocator = FixedPtrAllocator::new(0);
+    let result = allocate_from_hook(&allocator, 64, 256, 1);
+    assert!(matches!(result, Err(Error::InvalidArgument { .. })));
+    assert!(
+        allocator.freed.lock().unwrap().is_empty(),
+        "a rejected null pointer must not be passed to free"
+    );
+}
+
+#[test]
+fn hook_misaligned_pointer_is_freed_and_rejected() {
+    let allocator = FixedPtrAllocator::new(0x1004);
+    let result = allocate_from_hook(&allocator, 64, 256, 7);
+    assert!(matches!(result, Err(Error::Unsupported { .. })));
+    assert_eq!(*allocator.freed.lock().unwrap(), vec![(0x1004, 64, 7)]);
+}
+
 #[cfg(feature = "gpu-tests")]
 #[test]
 fn two_runtimes_on_one_ordinal_have_distinct_domains_and_streams() {
