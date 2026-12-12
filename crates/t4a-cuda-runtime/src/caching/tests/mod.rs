@@ -19,6 +19,8 @@ struct Model {
     /// Recorded events that have not completed, with their stream.
     pending: HashMap<u64, u64>,
     live_events: HashSet<u64>,
+    /// Optional stream on which `event_record` fails (for mid-set error tests).
+    fail_event_record_on: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -118,6 +120,10 @@ impl Driver for FakeDriver {
     }
     fn event_record(&mut self, event: u64, stream: u64) -> Result<()> {
         let mut m = self.m();
+        if m.fail_event_record_on == Some(stream) {
+            m.log.push(format!("event_record_fail {stream}"));
+            return Err(Error::invalid("injected event_record failure"));
+        }
         m.pending.insert(event, stream);
         m.log.push(format!("event_record {stream}"));
         Ok(())
@@ -369,6 +375,12 @@ fn hook_contract() {
     DeviceAllocator::close(&a);
     assert_eq!(a.usage(), (0, 0));
     assert!(matches!(a.free_ptr(p), Err(Error::InvalidArgument { .. })));
+    // The allocator remains usable after `close()`.
+    let q = DeviceAllocator::allocate(&a, 64, 512, 1).unwrap();
+    assert_eq!(q % 512, 0);
+    assert_eq!(a.usage(), (512, 2 * MIB as u64));
+    DeviceAllocator::free(&a, q, 64, 1);
+    assert_eq!(a.usage(), (0, 2 * MIB as u64));
 }
 
 #[test]
@@ -446,4 +458,316 @@ fn equal_size_tie_break_orders_by_key_and_prefers_non_expandable() {
     // `p0b` has expandable size 3 MiB vs `p2mid`'s 1 MiB, so `p2mid` wins the tie.
     assert_eq!(a.malloc(MIB, 1).unwrap(), p2mid);
     assert_eq!(a.malloc(MIB, 1).unwrap(), p0b);
+}
+
+#[test]
+fn mid_set_event_record_failure_keeps_block_out_of_cache() {
+    let (a, d) = allocator(64 * MIB, 64 * MIB);
+    let p = a.malloc(4096, 1).unwrap();
+    let neighbor = a.malloc(4096, 1).unwrap();
+    a.record_stream(p, 7).unwrap();
+    a.record_stream(p, 9).unwrap();
+    d.m().fail_event_record_on = Some(9);
+    d.take_log();
+
+    // Stream 7 records an event; stream 9 fails.
+    assert!(a.free_ptr(p).is_err());
+    assert_eq!(
+        d.take_log(),
+        vec![
+            "event_record 7".to_string(),
+            "event_record_fail 9".to_string()
+        ]
+    );
+
+    // Completing stream 7's event must NOT return `p` to the free pool because stream 9's use
+    // was never guarded by an event.
+    d.complete_stream(7);
+    a.free_ptr(neighbor).unwrap();
+    let q = a.malloc(4096, 1).unwrap();
+    assert_eq!(q, neighbor);
+    let r = a.malloc(4096, 1).unwrap();
+    assert_ne!(r, p);
+    assert_eq!(a.stats().active_bytes, 3 * 4096);
+    a.free_ptr(q).unwrap();
+    a.free_ptr(r).unwrap();
+}
+
+#[test]
+fn large_and_small_pool_boundary_isolation() {
+    let (a, d) = allocator(256 * MIB, 256 * MIB);
+    // Exact boundary: `K_SMALL_SIZE` (1 MiB) uses the small pool (2 MiB pages);
+    // `K_SMALL_SIZE + 1` rounds to `1 MiB + 512 B` and uses the large pool (20 MiB pages).
+    let small = a.malloc(K_SMALL_SIZE, 1).unwrap();
+    assert_eq!(a.stats().reserved_bytes, K_SMALL_BUFFER as u64);
+    assert_eq!(a.stats().segments, 1);
+
+    let large = a.malloc(K_SMALL_SIZE + 1, 1).unwrap();
+    assert_eq!(
+        a.stats().reserved_bytes,
+        (K_SMALL_BUFFER + LARGE_SEGMENT_SIZE) as u64
+    );
+    assert_eq!(a.stats().segments, 2);
+    assert_eq!(
+        a.stats().allocated_bytes,
+        (K_SMALL_SIZE + K_SMALL_SIZE + K_MIN_BLOCK_SIZE) as u64
+    );
+
+    // Freeing the large block cannot satisfy a small request, and freeing the small block cannot
+    // satisfy a large request.
+    a.free_ptr(large).unwrap();
+    let small2 = a.malloc(K_SMALL_SIZE, 1).unwrap();
+    assert_eq!(small2, small + K_SMALL_SIZE as u64);
+    a.free_ptr(small).unwrap();
+    a.free_ptr(small2).unwrap();
+    assert_eq!(free_blocks(&a, SMALL), vec![(small, K_SMALL_BUFFER)]);
+    assert_eq!(free_blocks(&a, LARGE), vec![(large, LARGE_SEGMENT_SIZE)]);
+
+    let large2 = a.malloc(K_SMALL_SIZE + 512, 1).unwrap();
+    assert_eq!(large2, large);
+    assert_eq!(
+        d.take_log()
+            .iter()
+            .filter(|l| l.starts_with("create"))
+            .count(),
+        2
+    );
+    a.free_ptr(large2).unwrap();
+}
+
+#[test]
+fn split_and_merge_parity_for_expandable_large_pool() {
+    let (a, _) = allocator(256 * MIB, 256 * MIB);
+    let base = a.malloc(LARGE_SEGMENT_SIZE, 1).unwrap();
+    a.free_ptr(base).unwrap();
+
+    // With expandable segments active, PyTorch's `should_split` splits large-pool blocks down to
+    // `K_MIN_BLOCK_SIZE` (512 B), unlike the non-expandable large pool (`remaining > 1 MiB`).
+    let almost_page = LARGE_SEGMENT_SIZE - K_MIN_BLOCK_SIZE;
+    let first = a.malloc(almost_page, 1).unwrap();
+    assert_eq!(first, base);
+    assert_eq!(
+        free_blocks(&a, LARGE),
+        vec![(base + almost_page as u64, K_MIN_BLOCK_SIZE)]
+    );
+
+    // Freeing `first` coalesces with the 512 B tail remainder, but never merges with the adjacent
+    // unmapped virtual range.
+    a.free_ptr(first).unwrap();
+    assert_eq!(free_blocks(&a, LARGE), vec![(base, LARGE_SEGMENT_SIZE)]);
+
+    // Exact-size allocation does not split (0-byte remainder).
+    let exact = a.malloc(LARGE_SEGMENT_SIZE, 1).unwrap();
+    assert_eq!(exact, base);
+    assert!(free_blocks(&a, LARGE).is_empty());
+    a.free_ptr(exact).unwrap();
+
+    // Three-way merge: [a][b][c] -> free a, free c, free b -> single coalesced 20 MiB block.
+    let p1 = a.malloc(4 * MIB, 1).unwrap();
+    let p2 = a.malloc(6 * MIB, 1).unwrap();
+    let p3 = a.malloc(10 * MIB, 1).unwrap();
+    assert_eq!(p1, base);
+    assert_eq!(p2, base + 4 * MIB as u64);
+    assert_eq!(p3, base + 10 * MIB as u64);
+    a.free_ptr(p1).unwrap();
+    a.free_ptr(p3).unwrap();
+    assert_eq!(free_blocks(&a, LARGE), vec![(p1, 4 * MIB), (p3, 10 * MIB)]);
+    a.free_ptr(p2).unwrap();
+    assert_eq!(free_blocks(&a, LARGE), vec![(base, LARGE_SEGMENT_SIZE)]);
+}
+
+#[test]
+fn best_fit_expandable_walk_prefers_bounded_block_over_smaller_tail() {
+    let (a, _) = allocator(512 * MIB, 512 * MIB);
+    // Lay out one large segment:
+    //   [0..20M: live] [20M..48M: 28M bounded free] [48M..68M: live] [68M..80M: 12M tail free]
+    // The 12 MiB tail borders the unmapped reserve (~576 MiB), so its `expandable_size` is huge,
+    // while the 28 MiB interior block is bounded (`expandable_size = 28 MiB`).
+    let _pin0 = a.malloc(20 * MIB, 1).unwrap();
+    let bounded = a.malloc(28 * MIB, 1).unwrap();
+    let _pin1 = a.malloc(20 * MIB, 1).unwrap();
+    let tail_pad = a.malloc(12 * MIB, 1).unwrap();
+    assert_eq!(a.stats().reserved_bytes, 80 * MIB as u64);
+    a.free_ptr(bounded).unwrap();
+    a.free_ptr(tail_pad).unwrap();
+
+    assert_eq!(
+        free_blocks(&a, LARGE),
+        vec![(tail_pad, 12 * MIB), (bounded, 28 * MIB)]
+    );
+
+    // Request 10 MiB: `lower_bound` lands on the 12 MiB tail block first, but PyTorch's
+    // `expandable_size` walk advances to the bounded 28 MiB block so the expandable tail stays
+    // contiguous for future growth.
+    let picked = a.malloc(10 * MIB, 1).unwrap();
+    assert_eq!(picked, bounded);
+    assert_eq!(a.stats().reserved_bytes, 80 * MIB as u64);
+
+    // The 12 MiB tail is still intact and extends in place for a 30 MiB request (only +20 MiB).
+    let grown = a.malloc(30 * MIB, 1).unwrap();
+    assert_eq!(grown, tail_pad);
+    assert_eq!(a.stats().reserved_bytes, 100 * MIB as u64);
+}
+
+#[test]
+fn segment_tail_unmap_only_on_cache_release_and_lowest_address_remap() {
+    let (a, d) = allocator(512 * MIB, 512 * MIB);
+    // Map 4 large pages (80 MiB):
+    //   [0..10M: pin0] [10M..50M: hole (spans full page 20M..40M)] [50M..60M: pin1] [60M..80M: tail]
+    let pin0 = a.malloc(10 * MIB, 1).unwrap();
+    let mid = a.malloc(40 * MIB, 1).unwrap();
+    let pin1 = a.malloc(10 * MIB, 1).unwrap();
+    let tail = a.malloc(20 * MIB, 1).unwrap();
+    assert_eq!(a.stats().reserved_bytes, 80 * MIB as u64);
+
+    // Freeing interior and tail blocks must NOT unmap physical pages (PyTorch parity: `free_block`
+    // never unmaps; unmapping runs only in `release_cached_blocks`).
+    a.free_ptr(mid).unwrap();
+    a.free_ptr(tail).unwrap();
+    assert_eq!(a.stats().reserved_bytes, 80 * MIB as u64);
+    assert_eq!(a.stats().num_device_free, 0);
+
+    // `empty_cache` unmaps only wholly free 20 MiB pages:
+    //   - `mid` [10M..50M] -> keeps before_free [10M..20M] & after_free [40M..50M], unmaps [20M..40M]
+    //   - `tail` [60M..80M] -> unmaps [60M..80M]
+    d.take_log();
+    a.empty_cache().unwrap();
+    assert_eq!(a.stats().reserved_bytes, 40 * MIB as u64);
+    assert_eq!(a.stats().num_device_free, 2);
+    assert_eq!(
+        free_blocks(&a, LARGE),
+        vec![
+            (pin0 + 10 * MIB as u64, 10 * MIB),
+            (pin0 + 40 * MIB as u64, 10 * MIB)
+        ]
+    );
+
+    // Remapping a 35 MiB request uses `find_expandable_block`, which scans `pool.unmapped` from
+    // the lowest address, backs up to `prev` (`before_free` [10M..20M]), maps [20M..40M], merges
+    // with BOTH `before_free` [10M..20M] and `after_free` [40M..50M] into a 40 MiB block, and
+    // satisfies the request inside the interior gap without touching the tail [60M..80M]!
+    let remapped = a.malloc(35 * MIB, 1).unwrap();
+    assert_eq!(remapped, mid);
+    assert_eq!(a.stats().reserved_bytes, 60 * MIB as u64);
+    assert_eq!(
+        free_blocks(&a, LARGE),
+        vec![(mid + 35 * MIB as u64, 5 * MIB)]
+    );
+    let _ = pin1;
+}
+
+#[test]
+fn fixed_trace_n30m14_step158_to_159_reproduces_growth_and_ws_first_avoids_it() {
+    const GIB: usize = 1 << 30;
+    // 8,589,934,592 B (an 8 GiB complex64 tensor).
+    const TENSOR_8G: usize = 8 * GIB;
+    // Exact `CUTENSOR_PLAN_REQUIRED_WORKSPACE` measured on A100 in tenferro-rs#3030:
+    // 8 GiB + 32 KiB = 8,589,967,360 B (32 KiB larger than an 8 GiB tensor).
+    const CUTENSOR_WS_8G: usize = 8_589_967_360;
+    const SMALL_WS: usize = 32 * MIB;
+    const A100_80G: usize = 80 * GIB;
+
+    // 1. Reproduce the exact A100 step 158 -> 159 `+6.11 GiB` jump (25.90 GiB -> 32.01 GiB):
+    //    Up to step 158, 26,520 MiB (25.90 GiB, 1,326 x 20 MiB pages) is mapped with the live
+    //    8 GiB tensor sitting at [16 GiB .. 24 GiB], leaving:
+    //      - [0 .. 16 GiB]           (16.00 GiB bounded free)
+    //      - [16 GiB .. 24 GiB]      (8.00 GiB live input tensor)
+    //      - [24 GiB .. 26,520 MiB]  (1,944 MiB ~= 1.90 GiB expandable tail)
+    {
+        let (a, _) = allocator(A100_80G, A100_80G);
+        let slot0 = a.malloc(TENSOR_8G, 1).unwrap();
+        let slot1 = a.malloc(TENSOR_8G, 1).unwrap();
+        let live_in = a.malloc(TENSOR_8G, 1).unwrap();
+        let tail_seed = a.malloc(1_944 * MIB, 1).unwrap();
+        assert_eq!(a.stats().reserved_bytes, 26_520 * MIB as u64);
+        a.free_ptr(slot0).unwrap();
+        a.free_ptr(slot1).unwrap();
+        a.free_ptr(tail_seed).unwrap();
+        assert_eq!(
+            free_blocks(&a, LARGE),
+            vec![(tail_seed, 1_944 * MIB), (slot0, 16 * GIB)]
+        );
+
+        // Step 159 with tenferro-rs's output-before-workspace order:
+        //   (a) `alloc(output = 8 GiB)` front-splits [0..16 GiB] into [0..8 GiB] + [8..16 GiB].
+        let out = a.malloc(TENSOR_8G, 1).unwrap();
+        assert_eq!(out, slot0);
+        //   (b) `alloc(ws = 8 GiB + 32 KiB)` misses the 8.00 GiB hole by 32 KiB and extends the
+        //       1,944 MiB tail by 313 x 20 MiB = 6,260 MiB (+6.11 GiB) to 32,780 MiB (32.01 GiB).
+        let ws = a.malloc(CUTENSOR_WS_8G, 1).unwrap();
+        assert_eq!(ws, tail_seed);
+        assert_eq!(a.stats().reserved_bytes, 32_780 * MIB as u64);
+        a.free_ptr(ws).unwrap();
+        a.free_ptr(live_in).unwrap();
+        a.free_ptr(out).unwrap();
+    }
+
+    // 2. Same layout with torch.einsum-style exact 8.00 GiB scratch (no +32 KiB):
+    //    [0..16 GiB] splits into two exact 8.00 GiB blocks with 0 bytes of segment growth.
+    {
+        let (a, _) = allocator(A100_80G, A100_80G);
+        let slot0 = a.malloc(TENSOR_8G, 1).unwrap();
+        let slot1 = a.malloc(TENSOR_8G, 1).unwrap();
+        let live_in = a.malloc(TENSOR_8G, 1).unwrap();
+        let tail_seed = a.malloc(1_944 * MIB, 1).unwrap();
+        a.free_ptr(slot0).unwrap();
+        a.free_ptr(slot1).unwrap();
+        a.free_ptr(tail_seed).unwrap();
+
+        let scratch = a.malloc(TENSOR_8G, 1).unwrap();
+        let out = a.malloc(TENSOR_8G, 1).unwrap();
+        assert_eq!(scratch, slot0);
+        assert_eq!(out, slot1);
+        assert_eq!(a.stats().reserved_bytes, 26_520 * MIB as u64);
+        a.free_ptr(scratch).unwrap();
+        a.free_ptr(live_in).unwrap();
+        a.free_ptr(out).unwrap();
+    }
+
+    // 3. Multi-step contraction + post-contraction transpose trace comparing output-first vs
+    //    workspace-first (matching torch.einsum order) with the real 8 GiB + 32 KiB workspace:
+    //      - Prelude establishes 1,290 MiB of earlier large-pool activity + first 8 GiB tensor.
+    //      - Two 8 GiB contractions (steps 118, 121), a contraction+transpose step (step 142),
+    //        and a subsequent 8 GiB contraction with 8 GiB + 32 KiB workspace (step 159).
+    let run_contraction_trace = |workspace_first: bool| -> u64 {
+        let (a, _) = allocator(A100_80G, A100_80G);
+        let prelude = a.malloc(1_290 * MIB, 1).unwrap();
+        let mut live = a.malloc(TENSOR_8G, 1).unwrap();
+        a.free_ptr(prelude).unwrap();
+
+        let step = |live: &mut u64, ws_bytes: usize, transpose: bool| {
+            let out = if workspace_first {
+                let ws = a.malloc(ws_bytes, 1).unwrap();
+                let out = a.malloc(TENSOR_8G, 1).unwrap();
+                a.free_ptr(ws).unwrap();
+                out
+            } else {
+                let out = a.malloc(TENSOR_8G, 1).unwrap();
+                let ws = a.malloc(ws_bytes, 1).unwrap();
+                a.free_ptr(ws).unwrap();
+                out
+            };
+            let next_live = if transpose {
+                let tr = a.malloc(TENSOR_8G, 1).unwrap();
+                a.free_ptr(out).unwrap();
+                tr
+            } else {
+                out
+            };
+            a.free_ptr(*live).unwrap();
+            *live = next_live;
+        };
+
+        step(&mut live, CUTENSOR_WS_8G, false); // step 118
+        step(&mut live, CUTENSOR_WS_8G, false); // step 121
+        step(&mut live, SMALL_WS, false); // intermediate 8 GiB contraction
+        step(&mut live, CUTENSOR_WS_8G, true); // contraction + transpose_to_labels
+        step(&mut live, CUTENSOR_WS_8G, false); // step 159
+        let peak_reserved = a.stats().reserved_bytes;
+        a.free_ptr(live).unwrap();
+        peak_reserved
+    };
+
+    assert_eq!(run_contraction_trace(false), 32_780 * MIB as u64); // 32.01 GiB (grows)
+    assert_eq!(run_contraction_trace(true), 25_880 * MIB as u64); // 25.27 GiB (no growth)
 }
