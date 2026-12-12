@@ -52,6 +52,11 @@ path = "tests/gpu_multi.rs"
 required-features = ["gpu-tests"]
 
 [[test]]
+name = "gpu_allocator"
+path = "tests/gpu_allocator.rs"
+required-features = ["gpu-tests"]
+
+[[test]]
 name = "gpu_faults"
 path = "tests/gpu_faults.rs"
 required-features = ["gpu-tests"]

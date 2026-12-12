@@ -67,9 +67,14 @@ pub(crate) fn init() -> Result<()> {
 /// Resolve the required driver symbols once, converting a missing symbol into a
 /// typed error instead of letting a later wrapper panic.
 fn probe_driver_symbols() -> Result<()> {
-    // SAFETY: `culib()` returns the library that was successfully loaded above.
+    probe_symbols(REQUIRED_SYMBOLS)
+}
+
+/// Resolve `symbols` in the loaded driver, converting a missing one into a typed error.
+pub(crate) fn probe_symbols(symbols: &[&[u8]]) -> Result<()> {
+    // SAFETY: only called after `init` loaded the library.
     let lib = unsafe { sys::culib() };
-    for symbol in REQUIRED_SYMBOLS {
+    for symbol in symbols {
         // SAFETY: only resolving the symbol; the value is dropped immediately.
         let resolved = unsafe { lib.get::<*const ()>(*symbol) };
         if resolved.is_err() {
@@ -199,6 +204,10 @@ impl ContextHolder {
 
     pub(crate) fn ordinal(&self) -> usize {
         self.ordinal
+    }
+
+    pub(crate) fn device(&self) -> sys::CUdevice {
+        self.device
     }
 
     /// Parameter bytes one launch on this device may pass.

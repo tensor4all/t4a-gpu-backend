@@ -9,6 +9,7 @@ use std::sync::Arc;
 use cudarc::driver::result as drv;
 use cudarc::driver::sys;
 
+use crate::allocator::DeviceAllocator;
 use crate::compile::{Artifact, ArtifactCache, CompileRequest};
 use crate::context::ContextHolder;
 use crate::error::{Error, Result};
@@ -44,9 +45,41 @@ impl Runtime {
     /// when the device lacks memory pools or a required driver symbol, and
     /// [`Error::Driver`] for a failing driver call.
     pub fn open(ordinal: usize, config: Config) -> Result<Self> {
+        Self::open_inner(ordinal, config, None)
+    }
+
+    /// Open `ordinal` and take every buffer from `allocator` instead of a `CUmemoryPool`.
+    ///
+    /// The runtime creates its stream and caches as [`Runtime::open`] does, but no pool:
+    /// allocations, frees (including the deferred free of quarantined buffers) and
+    /// `Stats::pool_used_bytes`/`pool_reserved_bytes` go through `allocator`,
+    /// [`Runtime::trim_pool`] does nothing, and [`DeviceAllocator::close`] is called once the
+    /// domain's stream drained at teardown. Several runtimes may share one allocator.
+    ///
+    /// `allocator` must hand out device memory belonging to `ordinal`. The [`DeviceAllocator`]
+    /// trait cannot express a device ordinal, so passing an allocator opened for another device
+    /// (for example [`crate::CachingAllocator::new`]`(1)` with `open_with_allocator(0, ..)`) is
+    /// not checked and would hand memory from the wrong device to this runtime's stream.
+    ///
+    /// # Errors
+    ///
+    /// As [`Runtime::open`].
+    pub fn open_with_allocator(
+        ordinal: usize,
+        config: Config,
+        allocator: Arc<dyn DeviceAllocator>,
+    ) -> Result<Self> {
+        Self::open_inner(ordinal, config, Some(allocator))
+    }
+
+    fn open_inner(
+        ordinal: usize,
+        config: Config,
+        allocator: Option<Arc<dyn DeviceAllocator>>,
+    ) -> Result<Self> {
         config.validate()?;
         let holder = ContextHolder::open(ordinal)?;
-        let domain = Domain::create(holder, &config)?;
+        let domain = Domain::create(holder, &config, allocator)?;
         let mut artifacts =
             ArtifactCache::new(config.artifact_cache_entries, config.artifact_cache_bytes);
         if let Some(dir) = &config.artifact_cache_dir {
@@ -347,6 +380,8 @@ impl Runtime {
     }
 
     /// Release pool memory above `keep_bytes` back to the driver.
+    ///
+    /// Does nothing for a runtime opened with [`Runtime::open_with_allocator`].
     ///
     /// # Errors
     ///

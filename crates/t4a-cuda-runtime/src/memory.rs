@@ -5,6 +5,9 @@
 //! allocated from that pool with `cuMemAllocFromPoolAsync` and freed with
 //! `cuMemFreeAsync` on the same stream, which is already ordered after every
 //! admitted use. No host-side lease or completion event is needed for them.
+//!
+//! A domain created with a [`DeviceAllocator`] creates no pool: its buffers come from the
+//! allocator and go back to it, in the same stream order.
 
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use cudarc::driver::result as drv;
 use cudarc::driver::sys;
 
+use crate::allocator::DeviceAllocator;
 use crate::context::{ContextHolder, CtxScope};
 use crate::error::{Error, Result};
 use crate::retirement::{Limits, Retirement, RetirementStats};
@@ -115,7 +119,8 @@ pub struct Stats {
     pub ordinal: usize,
     /// Allocation-domain identity; distinct for every opened runtime.
     pub domain_id: u64,
-    /// Identity of this runtime's explicit memory pool.
+    /// Identity of this runtime's explicit memory pool, or `0` for a runtime opened with
+    /// [`crate::Runtime::open_with_allocator`].
     pub pool_id: u64,
     /// Live device allocations.
     pub live_allocations: usize,
@@ -146,7 +151,8 @@ pub struct Stats {
 struct DomainState {
     live_allocations: usize,
     live_bytes: usize,
-    quarantined: Vec<sys::CUdeviceptr>,
+    /// Quarantined allocations and their byte length (0 until the last handle drops).
+    quarantined: Vec<(sys::CUdeviceptr, usize)>,
     broken: Option<String>,
 }
 
@@ -159,7 +165,10 @@ pub(crate) struct Domain {
     id: u64,
     holder: Arc<ContextHolder>,
     stream: sys::CUstream,
+    /// The explicit pool; null when `allocator` is set.
     pool: sys::CUmemoryPool,
+    /// The device-allocator hook that replaces the pool.
+    allocator: Option<Arc<dyn DeviceAllocator>>,
     retirement: Option<Retirement>,
     state: Mutex<DomainState>,
 }
@@ -171,10 +180,24 @@ unsafe impl Send for Domain {}
 unsafe impl Sync for Domain {}
 
 impl Domain {
-    pub(crate) fn create(holder: Arc<ContextHolder>, config: &Config) -> Result<Arc<Self>> {
+    pub(crate) fn create(
+        holder: Arc<ContextHolder>,
+        config: &Config,
+        allocator: Option<Arc<dyn DeviceAllocator>>,
+    ) -> Result<Arc<Self>> {
         let scope = holder.activate()?;
         let stream = drv::stream::create(drv::stream::StreamKind::NonBlocking)
             .map_err(Error::driver("cuStreamCreate"))?;
+        if allocator.is_some() {
+            drop(scope);
+            return Ok(Self::assemble(
+                holder,
+                config,
+                stream,
+                ptr::null_mut(),
+                allocator,
+            ));
+        }
         let pool = match unsafe { create_pool(holder.ordinal()) } {
             Ok(pool) => pool,
             Err(error) => {
@@ -202,19 +225,30 @@ impl Domain {
             return Err(Error::from_driver("cuMemPoolSetAttribute", error));
         }
         drop(scope);
-        Ok(Arc::new(Self {
+        Ok(Self::assemble(holder, config, stream, pool, None))
+    }
+
+    fn assemble(
+        holder: Arc<ContextHolder>,
+        config: &Config,
+        stream: sys::CUstream,
+        pool: sys::CUmemoryPool,
+        allocator: Option<Arc<dyn DeviceAllocator>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
             id: NEXT_DOMAIN_ID.fetch_add(1, Ordering::Relaxed),
             retirement: Some(Retirement::new(config.limits())),
             holder,
             stream,
             pool,
+            allocator,
             state: Mutex::new(DomainState {
                 live_allocations: 0,
                 live_bytes: 0,
                 quarantined: Vec::new(),
                 broken: None,
             }),
-        }))
+        })
     }
 
     pub(crate) fn id(&self) -> u64 {
@@ -266,8 +300,8 @@ impl Domain {
     /// Keep an allocation alive even though its foreign reader is unconfirmed.
     pub(crate) fn quarantine(&self, ptr: sys::CUdeviceptr) {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if !state.quarantined.contains(&ptr) {
-            state.quarantined.push(ptr);
+        if !state.quarantined.iter().any(|&(p, _)| p == ptr) {
+            state.quarantined.push((ptr, 0));
         }
     }
 
@@ -280,20 +314,25 @@ impl Domain {
             return Err(Error::Broken { detail });
         }
         let _scope = self.scope()?;
-        // SAFETY: pool and stream belong to this domain and are alive.
-        let ptr = unsafe { drv::mem_pool::alloc_async(self.pool, bytes, self.stream) }
-            .map_err(|e| Error::from_alloc(bytes, "cuMemAllocFromPoolAsync", e))?;
-        if alignment > 1 && (ptr as usize) % alignment != 0 {
-            // Never expose a misaligned buffer; return the memory to the pool.
-            // SAFETY: the allocation was just created on this stream.
-            unsafe {
-                let _ = drv::free_async(ptr, self.stream);
+        let ptr = match &self.allocator {
+            Some(allocator) => allocate_from_hook(
+                allocator.as_ref(),
+                bytes,
+                alignment,
+                self.stream as usize as u64,
+            )?,
+            // SAFETY: pool and stream belong to this domain and are alive.
+            None => {
+                let ptr = unsafe { drv::mem_pool::alloc_async(self.pool, bytes, self.stream) }
+                    .map_err(|e| Error::from_alloc(bytes, "cuMemAllocFromPoolAsync", e))?;
+                check_allocated_ptr(ptr, alignment, || {
+                    // SAFETY: the allocation was just created on this stream.
+                    unsafe {
+                        let _ = drv::free_async(ptr, self.stream);
+                    }
+                })?
             }
-            return Err(Error::unsupported(format!(
-                "pool allocation is {} but {alignment} alignment was requested",
-                ptr % alignment as u64
-            )));
-        }
+        };
         self.retirement().note_allocation();
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.live_allocations += 1;
@@ -308,15 +347,27 @@ impl Domain {
         }
         {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.quarantined.contains(&ptr) {
+            if let Some(entry) = state.quarantined.iter_mut().find(|(p, _)| *p == ptr) {
                 // An earlier failure could not prove that a foreign read ended.
+                entry.1 = bytes;
                 return;
             }
             state.live_allocations = state.live_allocations.saturating_sub(1);
             state.live_bytes = state.live_bytes.saturating_sub(bytes);
         }
         if self.broken().is_some() {
-            self.quarantine(ptr);
+            self.quarantine_bytes(ptr, bytes);
+            return;
+        }
+        if let Some(allocator) = &self.allocator {
+            match self.scope() {
+                // The free is ordered after every admitted use on this stream.
+                Ok(_scope) => allocator.free(ptr, bytes, self.stream as usize as u64),
+                Err(error) => {
+                    self.quarantine_bytes(ptr, bytes);
+                    self.mark_broken(error.to_string());
+                }
+            }
             return;
         }
         let queued = self.scope().and_then(|_scope| {
@@ -326,8 +377,16 @@ impl Domain {
                 .map_err(|e| Error::from_driver("cuMemFreeAsync", e))
         });
         if let Err(error) = queued {
-            self.quarantine(ptr);
+            self.quarantine_bytes(ptr, bytes);
             self.mark_broken(error.to_string());
+        }
+    }
+
+    fn quarantine_bytes(&self, ptr: sys::CUdeviceptr, bytes: usize) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        match state.quarantined.iter_mut().find(|(p, _)| *p == ptr) {
+            Some(entry) => entry.1 = bytes,
+            None => state.quarantined.push((ptr, bytes)),
         }
     }
 
@@ -355,6 +414,10 @@ impl Domain {
     }
 
     pub(crate) fn trim_pool(&self, keep_bytes: usize) -> Result<()> {
+        if self.allocator.is_some() {
+            // The allocator owns its cache; there is no pool to trim.
+            return Ok(());
+        }
         let _scope = self.scope()?;
         // SAFETY: the pool belongs to this domain.
         unsafe { drv::mem_pool::trim_to(self.pool, keep_bytes) }
@@ -384,6 +447,9 @@ impl Domain {
     }
 
     fn pool_attribute(&self) -> (u64, u64) {
+        if let Some(allocator) = &self.allocator {
+            return allocator.usage();
+        }
         let mut used = 0u64;
         let mut reserved = 0u64;
         let _scope = self.scope();
@@ -431,11 +497,20 @@ impl Drop for Domain {
                         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                         std::mem::take(&mut state.quarantined)
                     };
-                    for ptr in quarantined {
-                        // SAFETY: the stream completed, so nothing can still read it.
-                        unsafe {
-                            let _ = drv::free_sync(ptr);
+                    for (ptr, bytes) in quarantined {
+                        match &self.allocator {
+                            // The stream completed, so nothing can still read it.
+                            Some(allocator) => {
+                                allocator.free(ptr, bytes, self.stream as usize as u64)
+                            }
+                            // SAFETY: the stream completed, so nothing can still read it.
+                            None => unsafe {
+                                let _ = drv::free_sync(ptr);
+                            },
                         }
+                    }
+                    if let Some(allocator) = &self.allocator {
+                        allocator.close();
                     }
                     true
                 } else {
@@ -458,7 +533,9 @@ impl Drop for Domain {
         // SAFETY: every allocation was freed (or deliberately quarantined), so
         // the pool and stream can be destroyed exactly once.
         unsafe {
-            let _ = drv::mem_pool::destroy(self.pool);
+            if !self.pool.is_null() {
+                let _ = drv::mem_pool::destroy(self.pool);
+            }
             let _ = drv::stream::destroy(self.stream);
         }
     }
@@ -478,8 +555,38 @@ unsafe fn create_pool(ordinal: usize) -> Result<sys::CUmemoryPool> {
         reserved: [0; 54],
     };
     // SAFETY: `props` is fully initialised for the bound CUDA version.
-    // SAFETY: `props` is fully initialised for the bound CUDA version.
     unsafe { drv::mem_pool::create(&props) }.map_err(Error::driver("cuMemPoolCreate"))
+}
+
+fn allocate_from_hook(
+    allocator: &dyn DeviceAllocator,
+    bytes: usize,
+    alignment: usize,
+    stream: u64,
+) -> Result<sys::CUdeviceptr> {
+    let ptr = allocator.allocate(bytes, alignment, stream)?;
+    check_allocated_ptr(ptr, alignment, || allocator.free(ptr, bytes, stream))
+}
+
+fn check_allocated_ptr(
+    ptr: sys::CUdeviceptr,
+    alignment: usize,
+    on_misaligned: impl FnOnce(),
+) -> Result<sys::CUdeviceptr> {
+    if ptr == 0 {
+        return Err(Error::invalid(
+            "allocator returned a null device pointer for a non-empty allocation",
+        ));
+    }
+    if alignment > 1 && (ptr as usize) % alignment != 0 {
+        // Never expose a misaligned buffer; return the memory where it came from.
+        on_misaligned();
+        return Err(Error::unsupported(format!(
+            "pool allocation is {} but {alignment} alignment was requested",
+            ptr % alignment as u64
+        )));
+    }
+    Ok(ptr)
 }
 
 /// The allocation behind a buffer, freed in stream order when dropped.

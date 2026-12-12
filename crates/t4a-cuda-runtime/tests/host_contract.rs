@@ -6,7 +6,53 @@
 //! device error. Neither case may panic, and neither is reported as a hardware
 //! test success.
 
-use t4a_cuda_runtime::{device_count, CompileRequest, Config, Error, OutputKind, Runtime};
+use std::sync::Arc;
+
+use t4a_cuda_runtime::{
+    device_count, CachingAllocator, CompileRequest, Config, DeviceAllocator, Error, OutputKind,
+    Runtime,
+};
+
+/// An allocator implemented outside the crate: the hook is a public extension point.
+struct NeverAllocates;
+
+// SAFETY: it never returns a pointer.
+unsafe impl DeviceAllocator for NeverAllocates {
+    fn allocate(
+        &self,
+        bytes: usize,
+        _alignment: usize,
+        _stream: u64,
+    ) -> t4a_cuda_runtime::Result<u64> {
+        Err(Error::OutOfMemory { bytes })
+    }
+    fn free(&self, _ptr: u64, _bytes: usize, _stream: u64) {}
+    fn usage(&self) -> (u64, u64) {
+        (0, 0)
+    }
+    fn close(&self) {}
+}
+
+#[test]
+fn open_with_allocator_validates_configuration_first() {
+    let config = Config {
+        max_chunk_bytes: 0,
+        ..Config::default()
+    };
+    assert!(matches!(
+        Runtime::open_with_allocator(0, config, Arc::new(NeverAllocates)),
+        Err(Error::InvalidArgument { .. })
+    ));
+}
+
+#[test]
+fn caching_allocator_for_an_unknown_ordinal_is_a_typed_error() {
+    match CachingAllocator::new(usize::MAX) {
+        Err(Error::InvalidDevice { .. } | Error::DriverUnavailable { .. }) => {}
+        Err(other) => panic!("unexpected error for an unknown ordinal: {other}"),
+        Ok(_) => panic!("usize::MAX must never name a device"),
+    }
+}
 
 #[test]
 fn invalid_configuration_is_rejected_without_touching_cuda() {
