@@ -175,6 +175,8 @@ pub(crate) struct ContextHolder {
     context: sys::CUcontext,
     ordinal: usize,
     max_kernel_parameter_bytes: usize,
+    #[cfg(test)]
+    stub: bool,
 }
 
 // SAFETY: a retained context handle is process-wide and not thread-affine; every
@@ -199,7 +201,20 @@ impl ContextHolder {
             context,
             ordinal,
             max_kernel_parameter_bytes,
+            #[cfg(test)]
+            stub: false,
         }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stub_for_test() -> Arc<Self> {
+        Arc::new(Self {
+            device: 0,
+            context: ptr::null_mut(),
+            ordinal: 0,
+            max_kernel_parameter_bytes: MAX_KERNEL_PARAMETER_BYTES,
+            stub: true,
+        })
     }
 
     pub(crate) fn ordinal(&self) -> usize {
@@ -223,6 +238,13 @@ impl ContextHolder {
     /// Make this context current and return a scope that restores the previous
     /// one when dropped.
     pub(crate) fn activate(self: &Arc<Self>) -> Result<CtxScope> {
+        #[cfg(test)]
+        if self.stub {
+            return Ok(CtxScope {
+                holder: Arc::clone(self),
+                previous: None,
+            });
+        }
         let previous = drv::ctx::get_current().map_err(Error::driver("cuCtxGetCurrent"))?;
         if previous != Some(self.context) {
             // SAFETY: this holder retains the context.
@@ -238,6 +260,10 @@ impl ContextHolder {
 
 impl Drop for ContextHolder {
     fn drop(&mut self) {
+        #[cfg(test)]
+        if self.stub {
+            return;
+        }
         // SAFETY: this is the last strong reference; re-activate, release the
         // retain, and never restore a handle that was just released.
         let previous = drv::ctx::get_current().ok().flatten();
@@ -272,6 +298,10 @@ pub(crate) struct CtxScope {
 
 impl Drop for CtxScope {
     fn drop(&mut self) {
+        #[cfg(test)]
+        if self.holder.stub {
+            return;
+        }
         // SAFETY: restoring the value saved by `activate`; a failure here cannot
         // be reported from Drop and leaves the thread on the owning context.
         unsafe {

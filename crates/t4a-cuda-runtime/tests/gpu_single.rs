@@ -710,3 +710,54 @@ fn a_checkpoint_resolves_after_the_work_queued_before_it() {
     // The checkpoint covers the launch and the download that followed it.
     checkpoint.wait().expect("the checkpoint must resolve");
 }
+
+#[test]
+fn raw_scope_alloc_uninit_skips_zero_fill_and_round_trips_bytes() {
+    let mut runtime = open(0);
+    let expected: Vec<u8> = (0..1024u32)
+        .map(|value| ((value * 37) % 251) as u8)
+        .collect();
+    let source = runtime.upload(&expected).expect("upload");
+    let before = runtime.stats().retirement;
+
+    // SAFETY: `source` and `uninit` belong to this runtime, have identical length,
+    // and the device-to-device copy overwrites every byte of `uninit` on this
+    // runtime's stream before `assume_init` is called.
+    let initialized = unsafe {
+        runtime
+            .with_raw(vec![RawResource::Buffer(&source)], |raw| {
+                let src_ptr = raw.device_ptr(&source).expect("source is registered");
+                let uninit = raw
+                    .alloc_uninit(expected.len(), 256)
+                    .expect("uninit allocation inside raw scope");
+                let dst_ptr = raw
+                    .register_uninit(&uninit)
+                    .expect("registering same-domain uninit buffer");
+                assert_ne!(dst_ptr, 0);
+                assert_eq!(raw.register_uninit(&uninit).unwrap(), dst_ptr);
+                cudarc::driver::result::memcpy_dtod_async(
+                    dst_ptr,
+                    src_ptr,
+                    expected.len(),
+                    raw.stream() as usize as *mut cudarc::driver::sys::CUstream_st,
+                )
+                .expect("cuMemcpyDtoDAsync must succeed");
+                uninit.assume_init()
+            })
+            .expect("raw scope admission must succeed")
+    };
+
+    let after = runtime.stats().retirement;
+    assert_eq!(
+        after.zero_fills, before.zero_fills,
+        "RawScope::alloc_uninit must not enqueue a zero fill"
+    );
+    assert_eq!(
+        after.allocations,
+        before.allocations + 1,
+        "RawScope::alloc_uninit must still count the allocation"
+    );
+
+    let mut pending = runtime.download(&initialized).expect("download");
+    assert_eq!(pending.wait().expect("readback"), expected);
+}

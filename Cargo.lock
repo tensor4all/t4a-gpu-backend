@@ -129,7 +129,7 @@ checksum = "652fe0da94de880fa6db2894ef38e388cb3b187a0a97a7456edb8734051c7b8d"
 
 [[package]]
 name = "t4a-cuda-runtime"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "cudarc",
  "thiserror",

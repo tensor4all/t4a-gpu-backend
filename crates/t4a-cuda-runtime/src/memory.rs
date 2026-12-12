@@ -171,6 +171,8 @@ pub(crate) struct Domain {
     allocator: Option<Arc<dyn DeviceAllocator>>,
     retirement: Option<Retirement>,
     state: Mutex<DomainState>,
+    #[cfg(test)]
+    stub: bool,
 }
 
 // SAFETY: handles are context-scoped, never thread-affine, and every CUDA call
@@ -248,6 +250,27 @@ impl Domain {
                 quarantined: Vec::new(),
                 broken: None,
             }),
+            #[cfg(test)]
+            stub: false,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stub_for_test(allocator: Arc<dyn DeviceAllocator>) -> Arc<Self> {
+        Arc::new(Self {
+            id: NEXT_DOMAIN_ID.fetch_add(1, Ordering::Relaxed),
+            retirement: Some(Retirement::new(Config::default().limits())),
+            holder: ContextHolder::stub_for_test(),
+            stream: ptr::null_mut(),
+            pool: ptr::null_mut(),
+            allocator: Some(allocator),
+            state: Mutex::new(DomainState {
+                live_allocations: 0,
+                live_bytes: 0,
+                quarantined: Vec::new(),
+                broken: None,
+            }),
+            stub: true,
         })
     }
 
@@ -474,6 +497,10 @@ impl Domain {
 
 impl Drop for Domain {
     fn drop(&mut self) {
+        #[cfg(test)]
+        if self.stub {
+            return;
+        }
         // SAFETY: this is the last reference to the domain. All buffers, modules
         // and witnesses are already gone, so a single stream synchronisation
         // completes every queued free.
