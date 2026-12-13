@@ -447,3 +447,118 @@ fn equal_size_tie_break_orders_by_key_and_prefers_non_expandable() {
     assert_eq!(a.malloc(MIB, 1).unwrap(), p2mid);
     assert_eq!(a.malloc(MIB, 1).unwrap(), p0b);
 }
+
+#[test]
+fn caching_trace_records_only_ge_8gib_alloc_block_misses() {
+    const GIB: usize = 1 << 30;
+    let (a, _) = allocator(64 * GIB, 48 * GIB);
+
+    // Hold two live 8 GiB blocks on stream 1 and create a free block on stream 1 plus an 8 GiB
+    // free block on stream 2 (which stream 1 cannot reuse).
+    let live1 = a.malloc(8 * GIB, 1).unwrap();
+    let hole_s1 = a.malloc(4 * GIB, 1).unwrap();
+    let live2 = a.malloc(8 * GIB, 1).unwrap();
+    a.free_ptr(hole_s1).unwrap();
+
+    let free_s2 = a.malloc(8 * GIB, 2).unwrap();
+    a.free_ptr(free_s2).unwrap();
+
+    // Below 8 GiB rounded size: never recorded even when `alloc_block` runs.
+    let mut small_trace = TraceBuffer::with_capacity(TRACE_INITIAL_BLOCK_CAP);
+    let small_ptr = a
+        .lock()
+        .malloc(8 * GIB - K_MIN_BLOCK_SIZE, 3, Some(&mut small_trace))
+        .unwrap();
+    assert!(small_trace.is_empty());
+    a.free_ptr(small_ptr).unwrap();
+
+    // Rounded to 8 GiB (raw request is 8 GiB - 100) on stream 1: `get_free_block` misses,
+    // so `alloc_block` records one header and every free block in the large pool without
+    // reallocating `TraceBuffer::blocks`.
+    let raw_req = 8 * GIB - 100;
+    let mut miss_trace = TraceBuffer::with_capacity(TRACE_INITIAL_BLOCK_CAP);
+    let cap_before = miss_trace.blocks.capacity();
+    let ptr3 = a.lock().malloc(raw_req, 1, Some(&mut miss_trace)).unwrap();
+    assert_eq!(miss_trace.blocks.capacity(), cap_before);
+    assert_eq!(miss_trace.header_count, 1);
+
+    let mut rendered = Vec::new();
+    miss_trace.write_to(&mut rendered).unwrap();
+    let text = String::from_utf8(rendered).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    // Header + 3 free blocks in the large pool (stream 1 hole, stream 1 tail, stream 2 8 GiB,
+    // stream 3 ~8 GiB) => verify exact header fields and free block count match.
+    let expected_free_blocks = miss_trace.headers[0].unwrap().free_blocks;
+    assert_eq!(lines.len(), 1 + expected_free_blocks);
+    assert!(
+        lines[0].contains(&format!("request_bytes={raw_req}")),
+        "{}",
+        lines[0]
+    );
+    assert!(
+        lines[0].contains(&format!("rounded_bytes={}", 8 * GIB)),
+        "{}",
+        lines[0]
+    );
+    assert!(lines[0].contains("stream=0x1"), "{}", lines[0]);
+    assert!(lines[0].contains("pool=large"), "{}", lines[0]);
+    assert!(lines[0].contains("live_blocks=2"), "{}", lines[0]);
+    assert!(lines[0].contains("live_blocks_ge_8gib=2"), "{}", lines[0]);
+    assert!(lines[0].contains("retry=false"), "{}", lines[0]);
+    assert!(
+        lines[1..].iter().any(|l| {
+            l.contains(&format!("size={}", 4 * GIB))
+                && l.contains(&format!("offset={}", 8 * GIB))
+                && l.contains("expandable=true")
+                && l.contains("in_use=false")
+                && l.contains("stream=0x1")
+        }),
+        "{text}"
+    );
+    assert!(
+        lines[1..]
+            .iter()
+            .any(|l| l.contains("stream=0x2") && l.contains("in_use=false")),
+        "{text}"
+    );
+
+    // Freeing `ptr3` and re-requesting 8 GiB on stream 1 hits `get_free_block`, so NO trace is
+    // recorded.
+    a.free_ptr(ptr3).unwrap();
+    let mut hit_trace = TraceBuffer::with_capacity(TRACE_INITIAL_BLOCK_CAP);
+    let ptr3_reused = a.lock().malloc(8 * GIB, 1, Some(&mut hit_trace)).unwrap();
+    assert_eq!(ptr3_reused, ptr3);
+    assert!(hit_trace.is_empty());
+
+    // Keep live blocks alive until the end.
+    a.free_ptr(live1).unwrap();
+    a.free_ptr(live2).unwrap();
+    a.free_ptr(ptr3_reused).unwrap();
+}
+
+#[test]
+fn caching_trace_records_retry_after_oom_cache_release() {
+    const GIB: usize = 1 << 30;
+    // Each 8 GiB allocation maps 410 * 20 MiB = 8200 MiB. Cap physical memory to exactly two
+    // such mappings (16400 MiB): stream 2 caches 8 GiB, stream 1 holds 8 GiB, and stream 1's
+    // second 8 GiB request forces OOM -> release_cached_blocks -> retry.
+    let two_8gib_pages = 2 * (8 * GIB).div_ceil(LARGE_SEGMENT_SIZE) * LARGE_SEGMENT_SIZE;
+    let (a, _) = allocator(32 * GIB, two_8gib_pages);
+    let cached_s2 = a.malloc(8 * GIB, 2).unwrap();
+    a.free_ptr(cached_s2).unwrap();
+    let live_s1 = a.malloc(8 * GIB, 1).unwrap();
+
+    let mut trace = TraceBuffer::with_capacity(TRACE_INITIAL_BLOCK_CAP);
+    let ptr = a.lock().malloc(8 * GIB, 1, Some(&mut trace)).unwrap();
+    assert_ne!(ptr, 0);
+    assert_eq!(trace.header_count, 2);
+
+    let mut rendered = Vec::new();
+    trace.write_to(&mut rendered).unwrap();
+    let text = String::from_utf8(rendered).unwrap();
+    assert!(text.contains("retry=false"), "{text}");
+    assert!(text.contains("retry=true"), "{text}");
+
+    a.free_ptr(live_s1).unwrap();
+    a.free_ptr(ptr).unwrap();
+}

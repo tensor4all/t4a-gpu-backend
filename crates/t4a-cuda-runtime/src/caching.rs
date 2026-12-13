@@ -22,8 +22,9 @@
 //!   release every empty segment) and retries once before reporting out of memory.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::io::Write;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use cudarc::driver::result as drv;
 use cudarc::driver::sys;
@@ -50,6 +51,131 @@ const MAX_SPLIT_SIZE: usize = usize::MAX;
 /// `AcceleratorAllocatorConfig::max_non_split_rounding_size_` default: 20 MiB. Only read when a
 /// request is at least `MAX_SPLIT_SIZE`, which the default never is.
 const MAX_NON_SPLIT_ROUNDING_SIZE: usize = 20_971_520;
+/// Minimum rounded request size traced when `T4A_CACHING_TRACE=1` (8 GiB).
+const TRACE_MIN_ROUNDED_BYTES: usize = 8 * 1024 * 1024 * 1024;
+/// Preallocated free-block capacity per traced `malloc` call so no heap allocation happens while
+/// the allocator mutex is held.
+const TRACE_INITIAL_BLOCK_CAP: usize = 1024;
+
+static TRACE_ENABLED: OnceLock<bool> = OnceLock::new();
+
+fn trace_enabled() -> bool {
+    *TRACE_ENABLED.get_or_init(|| std::env::var_os("T4A_CACHING_TRACE").is_some_and(|v| v == "1"))
+}
+
+#[derive(Clone, Copy)]
+struct TraceHeader {
+    retry: bool,
+    request_bytes: usize,
+    rounded_bytes: usize,
+    stream: u64,
+    pool: usize,
+    allocated_bytes: u64,
+    reserved_bytes: u64,
+    segments: usize,
+    live_blocks: usize,
+    live_blocks_ge_8gib: usize,
+    active_blocks: usize,
+    active_blocks_ge_8gib: usize,
+    free_blocks: usize,
+    block_start: usize,
+    block_end: usize,
+    truncated_blocks: usize,
+}
+
+#[derive(Clone, Copy)]
+struct TraceBlock {
+    size: usize,
+    offset: u64,
+    segment_base: u64,
+    segment_total_size: usize,
+    expandable: bool,
+    unmapped_next: usize,
+    in_use: bool,
+    stream: u64,
+}
+
+struct TraceBuffer {
+    headers: [Option<TraceHeader>; 2],
+    header_count: usize,
+    blocks: Vec<TraceBlock>,
+}
+
+impl TraceBuffer {
+    fn with_capacity(block_cap: usize) -> Self {
+        Self {
+            headers: [None, None],
+            header_count: 0,
+            blocks: Vec::with_capacity(block_cap),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.header_count == 0
+    }
+
+    fn write_to<W: Write>(&self, out: &mut W) -> std::io::Result<()> {
+        for header in self.headers[..self.header_count].iter().flatten() {
+            let pool_name = if header.pool == SMALL {
+                "small"
+            } else {
+                "large"
+            };
+            writeln!(
+                out,
+                "[t4a-caching-trace] alloc_block retry={} request_bytes={} rounded_bytes={} \
+                 stream={:#x} pool={} allocated_bytes={} reserved_bytes={} segments={} \
+                 live_blocks={} live_blocks_ge_8gib={} active_blocks={} \
+                 active_blocks_ge_8gib={} free_blocks={}",
+                header.retry,
+                header.request_bytes,
+                header.rounded_bytes,
+                header.stream,
+                pool_name,
+                header.allocated_bytes,
+                header.reserved_bytes,
+                header.segments,
+                header.live_blocks,
+                header.live_blocks_ge_8gib,
+                header.active_blocks,
+                header.active_blocks_ge_8gib,
+                header.free_blocks,
+            )?;
+            for block in &self.blocks[header.block_start..header.block_end] {
+                writeln!(
+                    out,
+                    "  free_block size={} offset={} segment_base={:#x} \
+                     segment_total_size={} expandable={} unmapped_next={} in_use={} \
+                     stream={:#x}",
+                    block.size,
+                    block.offset,
+                    block.segment_base,
+                    block.segment_total_size,
+                    block.expandable,
+                    block.unmapped_next,
+                    block.in_use,
+                    block.stream,
+                )?;
+            }
+            if header.truncated_blocks > 0 {
+                writeln!(
+                    out,
+                    "  free_block_truncated count={}",
+                    header.truncated_blocks,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_to_stderr(&self) {
+        if self.is_empty() {
+            return;
+        }
+        let mut err = std::io::stderr().lock();
+        let _ = self.write_to(&mut err);
+    }
+}
 
 /// `registration_counter_global` (process-wide, starts at -1).
 static REGISTRATION_COUNTER_GLOBAL: AtomicI64 = AtomicI64::new(-1);
@@ -699,7 +825,12 @@ impl State {
     }
 
     /// `DeviceCachingAllocator::malloc`.
-    fn malloc(&mut self, orig_size: usize, stream: u64) -> Result<u64> {
+    fn malloc(
+        &mut self,
+        orig_size: usize,
+        stream: u64,
+        mut trace: Option<&mut TraceBuffer>,
+    ) -> Result<u64> {
         // prepare_for_malloc (no active captures).
         self.process_events()?;
 
@@ -719,16 +850,17 @@ impl State {
 
         // Can't reuse an existing block; try to get a new one.
         if !block_found {
-            block_found = self.alloc_block(&mut params, false)?;
+            block_found = self.alloc_block(&mut params, false, orig_size, trace.as_deref_mut())?;
             if !block_found {
                 // Free enough available cached blocks to satisfy alloc and retry.
                 if self.release_available_cached_blocks(&params) {
-                    block_found = self.alloc_block(&mut params, false)?;
+                    block_found =
+                        self.alloc_block(&mut params, false, orig_size, trace.as_deref_mut())?;
                 }
                 // Free all non-split cached blocks and retry alloc.
                 if !block_found {
                     self.release_cached_blocks()?;
-                    block_found = self.alloc_block(&mut params, true)?;
+                    block_found = self.alloc_block(&mut params, true, orig_size, trace)?;
                 }
             }
         }
@@ -833,10 +965,86 @@ impl State {
         true
     }
 
+    fn record_alloc_block_trace(
+        &self,
+        orig_size: usize,
+        p: &AllocParams,
+        is_retry: bool,
+        trace: &mut TraceBuffer,
+    ) {
+        if p.size < TRACE_MIN_ROUNDED_BYTES || trace.header_count >= trace.headers.len() {
+            return;
+        }
+        let live_blocks_ge_8gib = self
+            .allocated_blocks
+            .values()
+            .filter(|&&id| self.b(id).size >= TRACE_MIN_ROUNDED_BYTES)
+            .count();
+        let active_blocks_ge_8gib = self
+            .active_blocks
+            .iter()
+            .filter(|&&id| self.b(id).size >= TRACE_MIN_ROUNDED_BYTES)
+            .count();
+        let pool = &self.pools[p.pool];
+        let block_start = trace.blocks.len();
+        let mut truncated_blocks = 0usize;
+        for &id in pool.blocks.values() {
+            if trace.blocks.len() < trace.blocks.capacity() {
+                let b = self.b(id);
+                let seg = &self.segments[&b.segment];
+                let unmapped_next = match b.next {
+                    Some(next_id) if !self.b(next_id).mapped => self.b(next_id).size,
+                    _ => 0,
+                };
+                trace.blocks.push(TraceBlock {
+                    size: b.size,
+                    offset: b.ptr - seg.ptr,
+                    segment_base: seg.ptr,
+                    segment_total_size: seg.size(),
+                    expandable: true,
+                    unmapped_next,
+                    in_use: b.allocated,
+                    stream: b.stream,
+                });
+            } else {
+                truncated_blocks += 1;
+            }
+        }
+        let block_end = trace.blocks.len();
+        trace.headers[trace.header_count] = Some(TraceHeader {
+            retry: is_retry,
+            request_bytes: orig_size,
+            rounded_bytes: p.size,
+            stream: p.stream,
+            pool: p.pool,
+            allocated_bytes: self.stats.allocated_bytes,
+            reserved_bytes: self.stats.reserved_bytes,
+            segments: self.segments.len(),
+            live_blocks: self.allocated_blocks.len(),
+            live_blocks_ge_8gib,
+            active_blocks: self.active_blocks.len(),
+            active_blocks_ge_8gib,
+            free_blocks: pool.blocks.len(),
+            block_start,
+            block_end,
+            truncated_blocks,
+        });
+        trace.header_count += 1;
+    }
+
     /// `alloc_block` with expandable segments active.
-    fn alloc_block(&mut self, p: &mut AllocParams, is_retry: bool) -> Result<bool> {
+    fn alloc_block(
+        &mut self,
+        p: &mut AllocParams,
+        is_retry: bool,
+        orig_size: usize,
+        trace: Option<&mut TraceBuffer>,
+    ) -> Result<bool> {
         if is_retry {
             self.stats.num_alloc_retries += 1;
+        }
+        if let Some(trace) = trace {
+            self.record_alloc_block_trace(orig_size, p, is_retry, trace);
         }
         p.block = self.try_allocate_expandable_block(p.stream, p.pool, p.size)?;
         Ok(p.block.is_some())
@@ -1336,7 +1544,16 @@ impl CachingAllocator {
     /// [`Error::Driver`] for any other driver failure.
     pub fn malloc(&self, bytes: usize, stream: u64) -> Result<u64> {
         let _scope = self.scope()?;
-        self.lock().malloc(bytes, stream)
+        if !trace_enabled() || State::round_size(bytes) < TRACE_MIN_ROUNDED_BYTES {
+            return self.lock().malloc(bytes, stream, None);
+        }
+        let mut trace = TraceBuffer::with_capacity(TRACE_INITIAL_BLOCK_CAP);
+        let result = {
+            let mut state = self.lock();
+            state.malloc(bytes, stream, Some(&mut trace))
+        };
+        trace.write_to_stderr();
+        result
     }
 
     /// Return the block at `ptr` to the cache (`NativeCachingAllocator::free` / `free_locked`).
