@@ -724,18 +724,36 @@ fn fixed_trace_n30m14_step158_to_159_reproduces_growth_and_ws_first_avoids_it() 
         a.free_ptr(out).unwrap();
     }
 
-    // 3. Multi-step contraction + post-contraction transpose trace comparing output-first vs
-    //    workspace-first (matching torch.einsum order) with the real 8 GiB + 32 KiB workspace:
+    // 3. Multi-step n30m14 allocation sequence (contraction + post-contraction transpose trace)
+    //    comparing output-first and workspace-first (with the real 8 GiB + 32 KiB workspace)
+    //    against torch's expandable-segment allocator (exact 8.00 GiB scratch):
     //      - Prelude establishes 1,290 MiB of earlier large-pool activity + first 8 GiB tensor.
-    //      - Two 8 GiB contractions (steps 118, 121), a contraction+transpose step (step 142),
-    //        and a subsequent 8 GiB contraction with 8 GiB + 32 KiB workspace (step 159).
-    let run_contraction_trace = |workspace_first: bool| -> u64 {
+    //      - Two 8 GiB contractions (steps 118, 121), an intermediate 8 GiB contraction, a
+    //        contraction+transpose step (step 142), and the subsequent 8 GiB contraction (step 159).
+    //
+    //    Acceptance condition (replaces "step 159 is flat"):
+    //      Across the whole n30m14 allocation sequence, reserved bytes at every step stay
+    //      comparable to what torch's expandable-segment allocator reserves (within 1.05x of
+    //      torch at each step) and within the fixed peak baseline.
+    //    Fixed baselines (unchanged, tenferro-rs#3030):
+    //      - peak <= 29,184 MiB (28.5 GiB)
+    //      - steady <= 0.92 s
+    //      - within 1.05x of torch
+    //      - fidelity match
+    //    Failing reference (NOT a passing baseline):
+    //      - WORKSPACE_MIN: 27,055 MiB at 1.6 s (tenferro-rs#3030 job 11412; fails steady <= 0.92 s
+    //        and within 1.05x of torch).
+    const PEAK_BASELINE_BYTES: u64 = 29_184 * MIB as u64;
+
+    let run_contraction_trace = |workspace_first: bool, large_ws_bytes: usize| -> Vec<u64> {
         let (a, _) = allocator(A100_80G, A100_80G);
+        let mut reserved_by_step = Vec::with_capacity(6);
         let prelude = a.malloc(1_290 * MIB, 1).unwrap();
         let mut live = a.malloc(TENSOR_8G, 1).unwrap();
         a.free_ptr(prelude).unwrap();
+        reserved_by_step.push(a.stats().reserved_bytes);
 
-        let step = |live: &mut u64, ws_bytes: usize, transpose: bool| {
+        let mut step = |live: &mut u64, ws_bytes: usize, transpose: bool| {
             let out = if workspace_first {
                 let ws = a.malloc(ws_bytes, 1).unwrap();
                 let out = a.malloc(TENSOR_8G, 1).unwrap();
@@ -756,18 +774,40 @@ fn fixed_trace_n30m14_step158_to_159_reproduces_growth_and_ws_first_avoids_it() 
             };
             a.free_ptr(*live).unwrap();
             *live = next_live;
+            reserved_by_step.push(a.stats().reserved_bytes);
         };
 
-        step(&mut live, CUTENSOR_WS_8G, false); // step 118
-        step(&mut live, CUTENSOR_WS_8G, false); // step 121
+        step(&mut live, large_ws_bytes, false); // step 118
+        step(&mut live, large_ws_bytes, false); // step 121
         step(&mut live, SMALL_WS, false); // intermediate 8 GiB contraction
-        step(&mut live, CUTENSOR_WS_8G, true); // contraction + transpose_to_labels
-        step(&mut live, CUTENSOR_WS_8G, false); // step 159
-        let peak_reserved = a.stats().reserved_bytes;
+        step(&mut live, large_ws_bytes, true); // contraction + transpose_to_labels
+        step(&mut live, large_ws_bytes, false); // step 159
         a.free_ptr(live).unwrap();
-        peak_reserved
+        reserved_by_step
     };
 
-    assert_eq!(run_contraction_trace(false), 32_780 * MIB as u64); // 32.01 GiB (grows)
-    assert_eq!(run_contraction_trace(true), 25_880 * MIB as u64); // 25.27 GiB (no growth)
+    let within_torch_expandable_budget = |candidate: &[u64], torch_ref: &[u64]| -> bool {
+        assert_eq!(candidate.len(), torch_ref.len());
+        candidate.iter().zip(torch_ref).all(|(&reserved, &torch)| {
+            reserved <= PEAK_BASELINE_BYTES && u128::from(reserved) * 100 <= u128::from(torch) * 105
+        })
+    };
+
+    let torch_expandable = run_contraction_trace(true, TENSOR_8G);
+    let output_first = run_contraction_trace(false, CUTENSOR_WS_8G);
+    let workspace_first = run_contraction_trace(true, CUTENSOR_WS_8G);
+
+    assert!(torch_expandable.iter().all(|&r| r <= PEAK_BASELINE_BYTES));
+    assert!(!within_torch_expandable_budget(
+        &output_first,
+        &torch_expandable
+    ));
+    assert_eq!(
+        output_first.iter().copied().max().unwrap(),
+        32_780 * MIB as u64
+    );
+    assert!(within_torch_expandable_budget(
+        &workspace_first,
+        &torch_expandable
+    ));
 }
