@@ -30,6 +30,32 @@ pub enum RawResource<'a> {
     },
 }
 
+/// Registered device pointers plus owning handles that keep each allocation
+/// alive until the raw scope has sealed its stream work.
+#[derive(Default)]
+struct Registered {
+    pointers: Vec<usize>,
+    retained: Vec<Alloc>,
+}
+
+impl Registered {
+    fn register(&mut self, domain: &Arc<Domain>, alloc: &Alloc) -> Result<u64> {
+        if !Arc::ptr_eq(alloc.domain(), domain) {
+            return Err(Error::ForeignDomain);
+        }
+        let pointer = alloc.ptr() as usize;
+        if !self.pointers.contains(&pointer) {
+            self.pointers.push(pointer);
+            self.retained.push(alloc.retained_handle());
+        }
+        Ok(pointer as u64)
+    }
+
+    fn contains(&self, pointer: usize) -> bool {
+        self.pointers.contains(&pointer)
+    }
+}
+
 /// A raw view of the runtime that is only valid on the calling thread.
 ///
 /// This type is deliberately `!Send + !Sync`: the CUDA stream and context are
@@ -37,7 +63,7 @@ pub enum RawResource<'a> {
 pub struct RawScope<'a> {
     domain: &'a Arc<Domain>,
     stream: sys::CUstream,
-    registered: &'a std::cell::RefCell<Vec<usize>>,
+    registered: &'a std::cell::RefCell<Registered>,
     admission: &'a Admission<'a>,
     _not_send: PhantomData<*const ()>,
 }
@@ -65,7 +91,7 @@ impl RawScope<'_> {
             return Err(Error::ForeignDomain);
         }
         let pointer = buffer.device_ptr() as usize;
-        if !self.registered.borrow().contains(&pointer) {
+        if !self.registered.borrow().contains(pointer) {
             return Err(Error::invalid(
                 "buffer was not registered with this raw scope",
             ));
@@ -119,15 +145,7 @@ impl RawScope<'_> {
     }
 
     fn register_alloc(&self, alloc: &Alloc) -> Result<u64> {
-        if !Arc::ptr_eq(alloc.domain(), self.domain) {
-            return Err(Error::ForeignDomain);
-        }
-        let pointer = alloc.ptr() as usize;
-        let mut registered = self.registered.borrow_mut();
-        if !registered.contains(&pointer) {
-            registered.push(pointer);
-        }
-        Ok(pointer as u64)
+        self.registered.borrow_mut().register(self.domain, alloc)
     }
 
     /// Register `buffer` with this scope and return its device pointer.
@@ -194,7 +212,7 @@ impl RawScope<'_> {
             });
         }
         let pointer = buffer.device_ptr() as usize;
-        if !self.registered.borrow().contains(&pointer) {
+        if !self.registered.borrow().contains(pointer) {
             return Err(Error::invalid(
                 "buffer was not registered with this raw scope",
             ));
@@ -220,7 +238,10 @@ impl RawScope<'_> {
     ///
     /// As [`crate::Runtime::launch`]: the bound function's kernel ABI must match `args`,
     /// every device pointer must address the bytes the kernel uses, and any output
-    /// the caller later treats as initialised must be fully overwritten.
+    /// the caller later treats as initialised must be fully overwritten. Writing
+    /// to an imported read-only buffer ([`Buffer::is_read_only`]) through kernel
+    /// arguments is forbidden; the checked write helpers do not cover kernel
+    /// argument or raw-pointer paths.
     ///
     /// # Errors
     ///
@@ -294,14 +315,11 @@ pub(crate) unsafe fn with_raw<R>(
         return Err(Error::Broken { detail });
     }
     let mut keepalives: Vec<(Box<dyn Any + Send>, usize)> = Vec::new();
-    let mut registered: Vec<usize> = Vec::new();
+    let mut registered = Registered::default();
     for resource in resources {
         match resource {
             RawResource::Buffer(buffer) => {
-                if !Arc::ptr_eq(buffer.alloc().domain(), domain) {
-                    return Err(Error::ForeignDomain);
-                }
-                registered.push(buffer.device_ptr() as usize);
+                registered.register(domain, buffer.alloc())?;
             }
             RawResource::Keepalive { value, bytes } => keepalives.push((value, bytes)),
         }
@@ -319,12 +337,14 @@ pub(crate) unsafe fn with_raw<R>(
             // work that has not been enqueued yet.
             admission.add_keepalive(stream, value, bytes, false)?;
         }
+        let registered = std::cell::RefCell::new(registered);
+        // Declared after `registered` so unwinding poisons/seals the scope
+        // before the retained allocation handles are released.
         let mut guard = PanicGuard {
             domain,
             admission,
             armed: true,
         };
-        let registered = std::cell::RefCell::new(registered);
         let raw = RawScope {
             domain,
             stream,

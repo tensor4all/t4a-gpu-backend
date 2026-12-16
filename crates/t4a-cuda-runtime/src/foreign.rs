@@ -228,8 +228,10 @@ impl ForeignBorrowRecord {
         self.range_bytes
     }
 
-    /// Live individual borrows (accepted imports that have not finished owner
-    /// release, including pending stream work and in-progress release).
+    /// Live individual borrows in this domain (accepted imports that have not
+    /// finished owner release, including pending stream work and in-progress
+    /// release). The registry is per domain, so this count does not include
+    /// imports made by independent runtimes.
     pub fn outstanding(&self) -> usize {
         self.outstanding.load(Ordering::Acquire)
     }
@@ -279,7 +281,9 @@ impl ForeignAllocation {
         self.released.load(Ordering::Acquire)
     }
 
-    /// Allocation-wide live borrow count, including overlapping imports.
+    /// Allocation-wide live borrow count in this domain, including overlapping
+    /// imports. Imports made by independent runtimes belong to their own
+    /// per-domain registries and are not counted here.
     pub fn outstanding(&self) -> usize {
         self.record.outstanding()
     }
@@ -289,20 +293,28 @@ impl ForeignAllocation {
         &self.record
     }
 
-    pub(crate) fn finish(&self) {
+    /// Invoke the owner's release callback and update borrow accounting.
+    ///
+    /// A panicking callback is caught so `released` and borrow accounting are
+    /// never skipped; the panic payload is returned so the caller can re-raise
+    /// it only after the whole retirement batch is consistent.
+    pub(crate) fn finish(&self) -> Option<Box<dyn std::any::Any + Send>> {
         if self.retired.swap(true, Ordering::AcqRel) {
-            return;
+            return None;
         }
         let owner = self
             .owner
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .take();
-        if let Some(owner) = owner {
-            owner.release();
+        let panic = owner.and_then(|owner| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| owner.release())).err()
+        });
+        if panic.is_none() {
+            self.released.store(true, Ordering::Release);
         }
-        self.released.store(true, Ordering::Release);
         self.record.release_one();
+        panic
     }
 }
 
@@ -700,6 +712,12 @@ where
                 owner,
             });
         }
+        if let Some(detail) = domain.broken() {
+            return Err(ForeignImportRejected {
+                error: ForeignImportError::Broken { detail },
+                owner,
+            });
+        }
         match ready.kind {
             ReadyKind::Synchronized => {}
             ReadyKind::Stream(stream) => {
@@ -713,21 +731,27 @@ where
                 }
             }
         }
+        // The readiness wait is the commit point: once it is enqueued, a later
+        // state change (for example another thread breaking the domain) must
+        // not return the owner. The import commits and later reads fail closed
+        // through the normal broken-domain path.
         (validated.base, validated.range_bytes)
     };
-    if !domain.foreign_capacity_available() {
-        return Err(ForeignImportRejected {
-            error: ForeignImportError::Backpressure {
-                limit: domain.foreign_capacity_limit(),
-            },
-            owner,
-        });
-    }
-    if let Some(detail) = domain.broken() {
-        return Err(ForeignImportRejected {
-            error: ForeignImportError::Broken { detail },
-            owner,
-        });
+    if bytes == 0 {
+        if !domain.foreign_capacity_available() {
+            return Err(ForeignImportRejected {
+                error: ForeignImportError::Backpressure {
+                    limit: domain.foreign_capacity_limit(),
+                },
+                owner,
+            });
+        }
+        if let Some(detail) = domain.broken() {
+            return Err(ForeignImportRejected {
+                error: ForeignImportError::Broken { detail },
+                owner,
+            });
+        }
     }
     let owner: Box<dyn ForeignOwner> = Box::new(owner);
     Ok(domain.accept_foreign(ptr, bytes, align, owner, base, range_bytes))

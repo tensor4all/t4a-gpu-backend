@@ -580,8 +580,9 @@ impl Domain {
     }
 
     fn finish_foreign_inner(&self, inner: Arc<AllocInner>) {
+        let mut panic = None;
         if let Some(allocation) = inner.foreign_allocation() {
-            allocation.finish();
+            panic = allocation.finish();
             let record = allocation.borrow_record();
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             state.foreign_pending = state.foreign_pending.saturating_sub(1);
@@ -599,6 +600,9 @@ impl Domain {
             }
         }
         drop(inner);
+        if let Some(payload) = panic {
+            std::panic::resume_unwind(payload);
+        }
     }
 
     fn quarantine_pending_foreign(&self) {
@@ -687,8 +691,19 @@ impl Domain {
             }
             (finished, error)
         };
+        let mut panic = None;
         for inner in finished {
-            self.finish_foreign_inner(inner);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.finish_foreign_inner(inner);
+            }));
+            if let Err(payload) = result {
+                if panic.is_none() {
+                    panic = Some(payload);
+                }
+            }
+        }
+        if let Some(payload) = panic {
+            std::panic::resume_unwind(payload);
         }
         match error {
             Some(error) => Err(error),
@@ -1151,6 +1166,17 @@ impl Alloc {
 
     pub(crate) fn inner_arc(&self) -> Arc<AllocInner> {
         Arc::clone(&self.inner)
+    }
+
+    /// Another owning handle to the same allocation.
+    ///
+    /// The allocation is released only when the last handle (whether a
+    /// [`Buffer`], [`UninitBuffer`] or retained handle) is dropped.
+    pub(crate) fn retained_handle(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            domain: Arc::clone(&self.domain),
+        }
     }
 
     pub(crate) fn is_foreign(&self) -> bool {

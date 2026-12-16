@@ -517,7 +517,10 @@ impl Runtime {
     ///
     /// The kernel ABI must match `args`, every device pointer must be valid for
     /// the accesses the kernel performs, and outputs the caller later treats as
-    /// initialised must be fully overwritten.
+    /// initialised must be fully overwritten. Writing to an imported read-only
+    /// buffer ([`Buffer::is_read_only`]) through kernel arguments is forbidden:
+    /// [`Arg::DevicePtr`] and [`Arg::DevicePtrUninit`] validate the domain and
+    /// span but do not enforce read-only storage.
     ///
     /// # Errors
     ///
@@ -542,7 +545,13 @@ impl Runtime {
     ///
     /// The closure must use this stream, obey each kernel's ABI, read and write
     /// only within registered buffers or pointers it owns, and keep foreign and
-    /// vendor resources alive for as long as their queued work runs.
+    /// vendor resources alive for as long as their queued work runs. Writing to
+    /// an imported read-only buffer ([`Buffer::is_read_only`]) through raw
+    /// pointers or kernel arguments is forbidden: the checked write helpers
+    /// cover only their own registration/pointer calls, not arbitrary raw
+    /// pointer or kernel-argument paths. Buffers declared as
+    /// [`RawResource::Buffer`] or registered inside the closure are retained by
+    /// the runtime through closure exit.
     ///
     /// # Errors
     ///

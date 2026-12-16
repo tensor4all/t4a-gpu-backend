@@ -83,6 +83,8 @@ struct MockProbe {
     event_calls: AtomicUsize,
     fail_stream: bool,
     fail_event: bool,
+    break_on_wait_stream: bool,
+    break_on_wait_event: bool,
 }
 
 impl MockProbe {
@@ -95,6 +97,8 @@ impl MockProbe {
             event_calls: AtomicUsize::new(0),
             fail_stream: false,
             fail_event: false,
+            break_on_wait_stream: false,
+            break_on_wait_event: false,
         }
     }
 }
@@ -114,10 +118,13 @@ impl ForeignProbe for MockProbe {
 
     fn wait_stream(
         &self,
-        _domain: &Arc<Domain>,
+        domain: &Arc<Domain>,
         _stream: u64,
     ) -> std::result::Result<(), ForeignImportError> {
         self.stream_calls.fetch_add(1, Ordering::SeqCst);
+        if self.break_on_wait_stream {
+            domain.mark_broken("domain broke at readiness wait enqueue");
+        }
         if self.fail_stream {
             return Err(ForeignImportError::ContextMismatch);
         }
@@ -126,10 +133,13 @@ impl ForeignProbe for MockProbe {
 
     fn wait_event(
         &self,
-        _domain: &Arc<Domain>,
+        domain: &Arc<Domain>,
         _event: u64,
     ) -> std::result::Result<(), ForeignImportError> {
         self.event_calls.fetch_add(1, Ordering::SeqCst);
+        if self.break_on_wait_event {
+            domain.mark_broken("domain broke at readiness wait enqueue");
+        }
         if self.fail_event {
             return Err(ForeignImportError::ContextMismatch);
         }
@@ -932,4 +942,149 @@ fn last_drop_from_another_thread_retires_on_host_drain() {
     assert!(allocation.released());
     domain.observe().unwrap();
     assert_eq!(counters.releases.load(Ordering::SeqCst), 1);
+}
+
+struct PanickingOwner {
+    releases: Arc<AtomicUsize>,
+}
+
+impl ForeignOwner for PanickingOwner {
+    fn release(self: Box<Self>) {
+        self.releases.fetch_add(1, Ordering::SeqCst);
+        panic!("owner release callback panicked");
+    }
+}
+
+#[test]
+fn panicking_owner_callback_does_not_strand_the_rest_of_the_batch() {
+    let domain = stub_domain();
+    let panic_releases = Arc::new(AtomicUsize::new(0));
+    let normal = Arc::new(Counters::default());
+    let probe = MockProbe::new(valid_facts(0xd000, 0x200));
+    let (first, first_alloc) = import_with(
+        &domain,
+        &probe,
+        0xd000,
+        64,
+        16,
+        ReadyOn::synchronized(),
+        PanickingOwner {
+            releases: Arc::clone(&panic_releases),
+        },
+    )
+    .unwrap();
+    let (second, second_alloc) = import_with(
+        &domain,
+        &probe,
+        0xd080,
+        64,
+        16,
+        ReadyOn::synchronized(),
+        TestOwner::new(2, &normal),
+    )
+    .unwrap();
+    assert_eq!(first_alloc.outstanding(), 2);
+    drop(first);
+    drop(second);
+    complete_foreign_events(&domain);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| domain.drain_foreign()));
+    assert!(outcome.is_err(), "the owner panic must be re-raised");
+    assert_eq!(panic_releases.load(Ordering::SeqCst), 1);
+    assert_eq!(normal.releases.load(Ordering::SeqCst), 1);
+    assert_eq!(normal.drops.load(Ordering::SeqCst), 1);
+    assert!(second_alloc.released());
+    assert_eq!(first_alloc.outstanding(), 0);
+    assert_eq!(second_alloc.outstanding(), 0);
+    assert_eq!(domain.stats().foreign_live, 0);
+
+    // Both pending slots are returned: the whole configured capacity can be
+    // imported again without Backpressure.
+    let limit = domain.foreign_capacity_limit();
+    let filler = Arc::new(Counters::default());
+    let mut buffers = Vec::with_capacity(limit);
+    for _ in 0..limit {
+        let (buffer, _) = import_with(
+            &domain,
+            &probe,
+            0,
+            0,
+            16,
+            ReadyOn::synchronized(),
+            TestOwner::new(3, &filler),
+        )
+        .expect("slot returned after panicking release");
+        buffers.push(buffer);
+    }
+    let rejected = import_with(
+        &domain,
+        &probe,
+        0,
+        0,
+        16,
+        ReadyOn::synchronized(),
+        TestOwner::new(4, &filler),
+    )
+    .expect_err("capacity bound still applies");
+    assert!(matches!(
+        rejected.error,
+        ForeignImportError::Backpressure { limit: got } if got == limit
+    ));
+    drop(rejected);
+    drop(buffers);
+    domain.drain_foreign().unwrap();
+    assert_eq!(filler.releases.load(Ordering::SeqCst), limit);
+}
+
+#[test]
+fn readiness_enqueue_is_the_commit_point_for_a_broken_domain() {
+    let domain = stub_domain();
+    let counters = Arc::new(Counters::default());
+    let mut probe = MockProbe::new(valid_facts(0xe000, 0x100));
+    probe.break_on_wait_stream = true;
+    let outcome = import_with(
+        &domain,
+        &probe,
+        0xe000,
+        64,
+        16,
+        // SAFETY: mock probe never dereferences the stream handle.
+        unsafe { ReadyOn::from_raw_stream(13) },
+        TestOwner::new(1, &counters),
+    );
+    match outcome {
+        Ok((buffer, allocation)) => {
+            assert_eq!(probe.stream_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(counters.releases.load(Ordering::SeqCst), 0);
+            assert_eq!(domain.stats().foreign_live, 1);
+            assert_eq!(allocation.outstanding(), 1);
+            drop(buffer);
+            complete_foreign_events(&domain);
+            // The domain is broken, so completion cannot be proved and the
+            // owner is quarantined rather than returned or released early.
+            assert!(domain.observe().is_err());
+            assert_eq!(counters.releases.load(Ordering::SeqCst), 0);
+        }
+        Err(rejected) => panic!(
+            "owner returned after the readiness wait was enqueued: {:?}",
+            rejected.error
+        ),
+    }
+
+    // A domain already broken before admission rejects before any wait.
+    let domain = stub_domain();
+    domain.mark_broken("already broken");
+    let probe = MockProbe::new(valid_facts(0xf000, 0x100));
+    let rejected = import_with(
+        &domain,
+        &probe,
+        0xf000,
+        64,
+        16,
+        // SAFETY: mock probe never dereferences the stream handle.
+        unsafe { ReadyOn::from_raw_stream(17) },
+        TestOwner::new(2, &counters),
+    )
+    .expect_err("broken before wait");
+    assert!(matches!(rejected.error, ForeignImportError::Broken { .. }));
+    assert_eq!(probe.stream_calls.load(Ordering::SeqCst), 0);
 }

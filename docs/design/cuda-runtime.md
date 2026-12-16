@@ -299,7 +299,13 @@ a reference cycle.
   domain checks unchanged. `RawScope::register_write` / `RawScope::device_ptr_write` are the checked
   write registration gates and return `Error::ReadOnlyStorage` before submission for imported storage;
   `Buffer::is_foreign`, `is_read_only`, `is_unique` and `foreign_allocation` expose read-only
-  authority without breaking the existing raw-pointer API.
+  authority without breaking the existing raw-pointer API. Writing to an imported buffer through raw
+  pointers or kernel arguments is forbidden by the `unsafe` contracts of `with_raw`, `launch` and
+  `RawScope::launch`; the checked write helpers do not cover those paths. Buffers declared as
+  `RawResource::Buffer` or registered dynamically with `RawScope::register`/`register_uninit` are
+  retained by owning allocation handles through closure exit (including unwind), so dropping the last
+  caller handle inside the closure cannot retire an imported owner or enqueue an owned free before
+  work enqueued later in the same closure.
 
 ### Import boundary and validation
 
@@ -326,16 +332,23 @@ device. Non-null context evidence that contradicts the runtime, or mixed/conflic
 rejected with `ContextMismatch` rather than falling back. Then the span is checked with
 `ptr >= base` and `ptr + bytes <= base + range_bytes` (overflow checked), followed by `ptr % align == 0`.
 
-Rejection returns `Err(ForeignImportRejected { error, owner })` with the owner untouched: it is not
-boxed, dropped or released, and no readiness wait was issued. The reported driver range
-(`ForeignAllocation::base` / `range_bytes`) is kept separate from the imported span (`Buffer`
-pointer/length), allowing interior spans while identity/aliasing keys on the reported base.
+Validation, capacity and pre-wait domain-health rejections return
+`Err(ForeignImportRejected { error, owner })` with the owner untouched: it is not boxed, dropped or
+released, and no readiness wait was issued. Readiness itself can fail: a failed stream/event wait
+returns the owner. Once a readiness wait is enqueued successfully, admission is committed and never
+returns the owner because of a later state change (for example the domain becoming broken on another
+thread); the import completes and later reads fail closed through the normal broken-domain path. The
+reported driver range (`ForeignAllocation::base` / `range_bytes`) is kept separate from the imported
+span (`Buffer` pointer/length), allowing interior spans while identity/aliasing keys on the reported
+base.
 
 `ForeignBorrowRecord` is the allocation-wide record keyed by `(device, base)`: overlapping live
 imports share it and its `outstanding()` count, while each accepted import has its own
-`ForeignAllocation` with an independent `ForeignOwner` and `released()` signal. Stale records with
-zero outstanding borrows are replaced on reuse of the same address, even if an old external handle is
-still held. Empty imports use fresh records with `base = 0`, `range_bytes = 0`.
+`ForeignAllocation` with an independent `ForeignOwner` and `released()` signal. The registry is per
+domain; `outstanding()` counts only imports made by that runtime/domain and does not include imports
+made by independent runtimes. Stale records with zero outstanding borrows are replaced on reuse of
+the same address, even if an old external handle is still held. Empty imports use fresh records with
+`base = 0`, `range_bytes = 0`.
 
 ### Ordering, retirement, quarantine and teardown
 
@@ -347,7 +360,9 @@ on the domain's foreign-retirement queue. Poll points (`observe`, `observe_gated
 synchronisation and `Domain::drop` also drain them. `owner.release` runs at most once, only after the
 event completed, on the draining host thread with the runtime context active, and only after it
 returns is `ForeignAllocation::released()` set to `true` (Release/Acquire) and the outstanding borrow
-count decremented.
+count decremented. Batch cleanup is unwind-safe: each completed entry's release callback/accounting is
+finished before a panicking callback is re-raised, so the remaining completed entries still get their
+callbacks, pending slots and borrow records.
 
 On a broken domain, or if context activation / event creation / event record / event query fails at
 retirement, the domain becomes broken and quarantines the `Arc<AllocInner>` without calling or
