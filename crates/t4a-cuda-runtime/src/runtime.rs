@@ -147,9 +147,17 @@ impl Runtime {
     ///
     /// If `bytes > 0`, `ptr..ptr + bytes` must remain valid device memory in
     /// this runtime's device and same-process primary context until
-    /// `owner.release` is called. For `ReadyOn::from_raw_stream` or
-    /// `ReadyOn::from_raw_event`, the raw handle must satisfy that constructor's
-    /// contract.
+    /// `owner.release` is called. The **entire** span `ptr..ptr + bytes` must be
+    /// initialized by producer writes ordered before the selected readiness
+    /// point (for [`ReadyOn::synchronized`], completed before the call; for
+    /// `ReadyOn::from_raw_stream` / `ReadyOn::from_raw_event`, all producer
+    /// writes to the whole span ordered on or before that stream/event): a
+    /// prefix or partially written span is not acceptable, because every
+    /// runtime read path (launch arguments, download, raw scope) may read the
+    /// whole declared span. Writes into the imported span through raw pointers
+    /// or kernel arguments are forbidden for the lifetime of the import. For
+    /// `ReadyOn::from_raw_stream` or `ReadyOn::from_raw_event`, the raw handle
+    /// must also satisfy that constructor's contract.
     ///
     /// # Errors
     ///

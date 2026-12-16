@@ -913,41 +913,68 @@ impl Drop for Domain {
                 let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                 state.broken.is_some() || self.retirement().broken().is_some()
             };
-            if !broken {
-                let events: Vec<u64> = {
-                    let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                    state
-                        .foreign_retirements
-                        .iter()
-                        .filter_map(|entry| entry.event.map(|event| event as usize as u64))
-                        .collect()
-                };
-                if let Some(stub) = &self.stub_foreign {
-                    let mut stub = stub.lock().unwrap_or_else(|p| p.into_inner());
-                    stub.completed.extend(events);
-                }
-                let _ = self.drain_foreign();
-                let quarantined = {
+            if broken {
+                // Completion is not proven: quarantine every pending owner and
+                // leak the records rather than calling any release callback.
+                self.quarantine_pending_foreign();
+                let leaked: Vec<Arc<AllocInner>> = {
                     let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                    std::mem::take(&mut state.quarantined_foreign)
+                    let mut leaked = std::mem::take(&mut state.quarantined_foreign);
+                    leaked.extend(
+                        std::mem::take(&mut state.foreign_retirements)
+                            .into_iter()
+                            .map(|entry| entry.inner),
+                    );
+                    leaked
                 };
-                for inner in quarantined {
-                    self.finish_foreign_inner(inner);
+                for inner in leaked {
+                    std::mem::forget(inner);
                 }
                 return;
             }
-            let leaked: Vec<Arc<AllocInner>> = {
-                let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                let mut leaked = std::mem::take(&mut state.quarantined_foreign);
-                leaked.extend(
-                    std::mem::take(&mut state.foreign_retirements)
-                        .into_iter()
-                        .map(|entry| entry.inner),
-                );
-                leaked
+            let events: Vec<u64> = {
+                let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                state
+                    .foreign_retirements
+                    .iter()
+                    .filter_map(|entry| entry.event.map(|event| event as usize as u64))
+                    .collect()
             };
-            for inner in leaked {
-                std::mem::forget(inner);
+            if let Some(stub) = &self.stub_foreign {
+                let mut stub = stub.lock().unwrap_or_else(|p| p.into_inner());
+                stub.completed.extend(events);
+            }
+            // A panicking release must not escape Drop: keep the batch
+            // accounting complete, then leak whatever is left unproven.
+            let drained = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.drain_foreign().is_ok()
+            }))
+            .unwrap_or(false);
+            if !drained {
+                self.quarantine_pending_foreign();
+                let leaked: Vec<Arc<AllocInner>> = {
+                    let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    let mut leaked = std::mem::take(&mut state.quarantined_foreign);
+                    leaked.extend(
+                        std::mem::take(&mut state.foreign_retirements)
+                            .into_iter()
+                            .map(|entry| entry.inner),
+                    );
+                    leaked
+                };
+                for inner in leaked {
+                    std::mem::forget(inner);
+                }
+                return;
+            }
+            let quarantined = {
+                let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                std::mem::take(&mut state.quarantined_foreign)
+            };
+            for inner in quarantined {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.finish_foreign_inner(inner);
+                }));
             }
             return;
         }
@@ -956,53 +983,83 @@ impl Drop for Domain {
         // completes every queued free.
         let drained = match self.scope() {
             Ok(_scope) => {
-                let sync_ok = unsafe { drv::stream::synchronize(self.stream) }
-                    .map_err(Error::driver("cuStreamSynchronize"))
-                    .is_ok();
-                let foreign_ok = self.drain_foreign().is_ok();
-                let drained_retirement = self.retirement().observe(self.stream).is_ok()
-                    && self.retirement().is_drained();
-                let (broken, foreign_remaining) = {
-                    let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                    (
-                        state.broken.is_some() || self.retirement().broken().is_some(),
-                        !state.foreign_retirements.is_empty(),
-                    )
-                };
-                if sync_ok && !broken && drained_retirement && foreign_ok && !foreign_remaining {
-                    let (quarantined_pool, quarantined_foreign) = {
-                        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                        (
-                            std::mem::take(&mut state.quarantined_pool),
-                            std::mem::take(&mut state.quarantined_foreign),
-                        )
-                    };
-                    for (ptr, bytes) in quarantined_pool {
-                        match &self.allocator {
-                            // The stream completed, so nothing can still read it.
-                            Some(allocator) => {
-                                allocator.free(ptr, bytes, self.stream as usize as u64)
+                // Prove completion before draining any foreign retirement. A
+                // broken domain or a failed stream synchronisation cannot prove
+                // completion, so quarantine pending records without releasing.
+                if self.broken().is_some() {
+                    self.quarantine_pending_foreign();
+                    false
+                } else {
+                    let sync_ok = unsafe { drv::stream::synchronize(self.stream) }
+                        .map_err(Error::driver("cuStreamSynchronize"))
+                        .is_ok();
+                    if !sync_ok || self.broken().is_some() {
+                        self.quarantine_pending_foreign();
+                        false
+                    } else {
+                        let foreign_ok =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                self.drain_foreign().is_ok()
+                            }))
+                            .unwrap_or(false);
+                        let drained_retirement = self.retirement().observe(self.stream).is_ok()
+                            && self.retirement().is_drained();
+                        let (broken, foreign_remaining) = {
+                            let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                            (
+                                state.broken.is_some() || self.retirement().broken().is_some(),
+                                !state.foreign_retirements.is_empty(),
+                            )
+                        };
+                        if sync_ok
+                            && !broken
+                            && drained_retirement
+                            && foreign_ok
+                            && !foreign_remaining
+                        {
+                            let (quarantined_pool, quarantined_foreign) = {
+                                let mut state =
+                                    self.state.lock().unwrap_or_else(|p| p.into_inner());
+                                (
+                                    std::mem::take(&mut state.quarantined_pool),
+                                    std::mem::take(&mut state.quarantined_foreign),
+                                )
+                            };
+                            for (ptr, bytes) in quarantined_pool {
+                                match &self.allocator {
+                                    // The stream completed, so nothing can still read it.
+                                    Some(allocator) => {
+                                        allocator.free(ptr, bytes, self.stream as usize as u64)
+                                    }
+                                    // SAFETY: the stream completed, so nothing can still read it.
+                                    None => unsafe {
+                                        let _ = drv::free_sync(ptr);
+                                    },
+                                }
                             }
-                            // SAFETY: the stream completed, so nothing can still read it.
-                            None => unsafe {
-                                let _ = drv::free_sync(ptr);
-                            },
+                            if let Some(allocator) = &self.allocator {
+                                allocator.close();
+                            }
+                            // Completion is proven and the domain is clean; a
+                            // quarantined foreign owner may now be released, but
+                            // a panicking release callback must never escape Drop.
+                            for inner in quarantined_foreign {
+                                let _ =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        self.finish_foreign_inner(inner);
+                                    }));
+                            }
+                            true
+                        } else {
+                            false
                         }
                     }
-                    if let Some(allocator) = &self.allocator {
-                        allocator.close();
-                    }
-                    // Completion is proven and the domain is clean; a quarantined
-                    // foreign owner may now be released.
-                    for inner in quarantined_foreign {
-                        self.finish_foreign_inner(inner);
-                    }
-                    true
-                } else {
-                    false
                 }
             }
-            Err(_) => false,
+            Err(_) => {
+                self.quarantine_pending_foreign();
+                false
+            }
         };
         let _scope = self.scope();
         if !drained {

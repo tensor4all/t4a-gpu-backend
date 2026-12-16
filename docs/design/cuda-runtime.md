@@ -315,13 +315,23 @@ unsafe fn Runtime::import_foreign(
 ) -> Result<(Buffer, Arc<ForeignAllocation>), ForeignImportRejected<O>>
 ```
 
+The `unsafe` contract requires the **entire** span `ptr..ptr + bytes` to be initialized by
+producer writes ordered before the selected readiness point (`ReadyOn::synchronized` means the
+writes completed before the call; `from_raw_stream` / `from_raw_event` mean all writes covering the
+whole span are ordered on or before that stream/event). A prefix or partially written span is not
+acceptable, because every runtime read path (launch arguments, download, raw scope) may read the
+whole declared span. Writes into the imported span through raw pointers or kernel arguments are
+forbidden for the lifetime of the import; the checked write helpers do not cover those paths.
+
 `ReadyOn` is opaque: `ReadyOn::synchronized()` is the caller-completed assertion, and the `unsafe`
 `from_raw_stream` / `from_raw_event` constructors arrange a stream-ordered wait. A stream handle's
 context is checked with `cuStreamGetCtx` against the runtime primary context (stream `0` denotes the
 legacy default stream of the runtime context). CUDA has no event-context query, so event readiness
 relies on the `unsafe from_raw_event` caller contract that the event is usable in that primary
 context, and driver rejection of the wait is reported as `ContextMismatch`. Validation runs before
-any `ReadyOn` wait or `Buffer` construction. In order:
+any `ReadyOn` wait or `Buffer` construction. `ForeignImportError::Backpressure` is a soft admission
+bound: the capacity check and reservation are separate lock acquisitions, and live imports count
+against `max_pending_records` alongside pending retirements. In order:
 runtime open/healthy; alignment is non-zero power of two; empty spans (`bytes == 0`) skip driver
 pointer queries and readiness and still retire the owner; non-empty pointers must be non-null and
 registered; memory type must be device; `DEVICE_ORDINAL` must match; `CONTEXT` must match the
@@ -362,7 +372,11 @@ event completed, on the draining host thread with the runtime context active, an
 returns is `ForeignAllocation::released()` set to `true` (Release/Acquire) and the outstanding borrow
 count decremented. Batch cleanup is unwind-safe: each completed entry's release callback/accounting is
 finished before a panicking callback is re-raised, so the remaining completed entries still get their
-callbacks, pending slots and borrow records.
+callbacks, pending slots and borrow records. After a panicking release, `released()` stays `false`
+permanently while the borrow accounting (`outstanding()`) was already returned and a second finish is
+a no-op. `Domain::drop` proves completion (successful stream synchronisation on a healthy domain)
+before any foreign drain, quarantines/leaks unproven records instead of draining them, and catches
+panicking release callbacks so no panic escapes `Drop`.
 
 On a broken domain, or if context activation / event creation / event record / event query fails at
 retirement, the domain becomes broken and quarantines the `Arc<AllocInner>` without calling or

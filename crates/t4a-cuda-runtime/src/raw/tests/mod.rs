@@ -361,3 +361,62 @@ fn dynamically_registered_foreign_buffer_is_retained_through_closure_exit() {
     assert!(allocation.released());
     assert_eq!(allocation.outstanding(), 0);
 }
+
+#[test]
+fn dynamically_registered_foreign_buffer_is_retained_through_closure_unwind() {
+    let allocator = Arc::new(BumpAllocator::new(0x5000));
+    let domain = Domain::stub_for_test(allocator);
+    let releases = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let probe = RawTestProbe {
+        facts: crate::foreign::PointerFacts {
+            memory_type: 2,
+            device_ordinal: 0,
+            context: Some(0),
+            base: 0x8000,
+            range_bytes: 0x100,
+            mempool: None,
+            pool_access: None,
+        },
+    };
+    // SAFETY: stub domain issues no CUDA calls; the probe supplies all facts.
+    let (buffer, allocation) = unsafe {
+        crate::foreign::import_foreign_with(
+            &domain,
+            0x8000,
+            64,
+            16,
+            crate::foreign::ReadyOn::synchronized(),
+            RawTestOwner {
+                releases: Arc::clone(&releases),
+            },
+            &probe,
+        )
+    }
+    .expect("import");
+    // SAFETY: stub domain issues no CUDA calls; the closure only registers the
+    // imported buffer, drops its handle and then unwinds.
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        with_raw(&domain, Vec::new(), |raw| {
+            let ptr = raw.register(&buffer).unwrap();
+            assert_eq!(ptr, 0x8000);
+            drop(buffer);
+            // The retained handle must keep the allocation alive until unwind
+            // leaves the scope, so no retirement event is recorded yet.
+            assert_eq!(domain.stub_foreign_state().lock().unwrap().next_event, 0);
+            assert_eq!(allocation.outstanding(), 1);
+            assert!(!allocation.released());
+            panic!("closure unwind");
+        })
+    }));
+    assert!(outcome.is_err());
+    // Unwind drops the panic guard (poisoning and sealing the scope) before the
+    // retained handles, so the import is quarantined rather than released early.
+    assert_eq!(domain.stub_foreign_state().lock().unwrap().next_event, 0);
+    assert_eq!(allocation.outstanding(), 1);
+    assert!(!allocation.released());
+    assert!(domain.broken().is_some());
+    drop(domain);
+    assert_eq!(releases.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(allocation.outstanding(), 1);
+    assert!(!allocation.released());
+}

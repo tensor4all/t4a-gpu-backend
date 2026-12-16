@@ -993,6 +993,9 @@ fn panicking_owner_callback_does_not_strand_the_rest_of_the_batch() {
     assert_eq!(normal.releases.load(Ordering::SeqCst), 1);
     assert_eq!(normal.drops.load(Ordering::SeqCst), 1);
     assert!(second_alloc.released());
+    // Post-panic contract: the panicking import stays `released() == false`
+    // permanently even though its borrow accounting was returned.
+    assert!(!first_alloc.released());
     assert_eq!(first_alloc.outstanding(), 0);
     assert_eq!(second_alloc.outstanding(), 0);
     assert_eq!(domain.stats().foreign_live, 0);
@@ -1087,4 +1090,50 @@ fn readiness_enqueue_is_the_commit_point_for_a_broken_domain() {
     .expect_err("broken before wait");
     assert!(matches!(rejected.error, ForeignImportError::Broken { .. }));
     assert_eq!(probe.stream_calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn domain_drop_contains_panicking_release_and_returns_remaining_accounting() {
+    let domain = stub_domain();
+    let panic_releases = Arc::new(AtomicUsize::new(0));
+    let normal = Arc::new(Counters::default());
+    let probe = MockProbe::new(valid_facts(0xd800, 0x200));
+    let (first, first_alloc) = import_with(
+        &domain,
+        &probe,
+        0xd800,
+        64,
+        16,
+        ReadyOn::synchronized(),
+        PanickingOwner {
+            releases: Arc::clone(&panic_releases),
+        },
+    )
+    .unwrap();
+    let (second, second_alloc) = import_with(
+        &domain,
+        &probe,
+        0xd880,
+        64,
+        16,
+        ReadyOn::synchronized(),
+        TestOwner::new(2, &normal),
+    )
+    .unwrap();
+    drop(first);
+    drop(second);
+    // Dropping the domain drains completed entries and must not let the
+    // panicking release escape; the rest of the batch still releases.
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(domain)));
+    assert!(
+        outcome.is_ok(),
+        "Domain::drop must not propagate a release panic"
+    );
+    assert_eq!(panic_releases.load(Ordering::SeqCst), 1);
+    assert_eq!(normal.releases.load(Ordering::SeqCst), 1);
+    assert_eq!(normal.drops.load(Ordering::SeqCst), 1);
+    assert!(!first_alloc.released());
+    assert_eq!(first_alloc.outstanding(), 0);
+    assert!(second_alloc.released());
+    assert_eq!(second_alloc.outstanding(), 0);
 }

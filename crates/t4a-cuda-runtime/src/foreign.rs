@@ -86,6 +86,11 @@ pub enum ForeignImportError {
         align: usize,
     },
     /// The runtime has reached its configured pending foreign-record limit.
+    ///
+    /// This is a soft admission bound, not a hard limit: the capacity check and
+    /// the `foreign_pending` increment are separate lock acquisitions, and
+    /// `foreign_pending` counts live imports as well as pending retirements.
+    /// Concurrent imports can therefore overshoot `max_pending_records`.
     #[error("foreign retirement record limit {limit} is full")]
     Backpressure {
         /// Configured maximum pending foreign records.
@@ -142,6 +147,8 @@ enum ReadyKind {
 
 impl ReadyOn {
     /// The caller has already synchronized the producer; nothing to wait for.
+    /// The caller asserts that producer writes initialized the entire imported
+    /// span before the import call.
     pub const fn synchronized() -> Self {
         Self {
             kind: ReadyKind::Synchronized,
@@ -156,8 +163,8 @@ impl ReadyOn {
     ///
     /// `stream` must be `0` or a valid `CUstream` usable in the importing
     /// runtime's primary context for the duration of the import call, and all
-    /// producer writes to the imported memory must be ordered on or completed
-    /// before `stream`.
+    /// producer writes covering the entire imported span (not a prefix or
+    /// partially written span) must be ordered on or completed before `stream`.
     pub unsafe fn from_raw_stream(stream: u64) -> Self {
         Self {
             kind: ReadyKind::Stream(stream),
@@ -175,7 +182,8 @@ impl ReadyOn {
     ///
     /// `event` must be a valid `CUevent` usable in the importing runtime's
     /// primary context for the duration of the import call, and all producer
-    /// writes to the imported memory must have been recorded before `event`.
+    /// writes covering the entire imported span (not a prefix or partially
+    /// written span) must have been recorded before `event`.
     pub unsafe fn from_raw_event(event: u64) -> Self {
         Self {
             kind: ReadyKind::Event(event),
@@ -230,8 +238,9 @@ impl ForeignBorrowRecord {
 
     /// Live individual borrows in this domain (accepted imports that have not
     /// finished owner release, including pending stream work and in-progress
-    /// release). The registry is per domain, so this count does not include
-    /// imports made by independent runtimes.
+    /// release). A panicking release still returns its borrow accounting; see
+    /// [`ForeignAllocation::released`]. The registry is per domain, so this
+    /// count does not include imports made by independent runtimes.
     pub fn outstanding(&self) -> usize {
         self.outstanding.load(Ordering::Acquire)
     }
@@ -276,14 +285,22 @@ impl ForeignAllocation {
         self.range_bytes
     }
 
-    /// Whether `owner.release` has returned for this individual import.
+    /// Whether `owner.release` has returned normally for this individual import.
+    ///
+    /// Post-panic contract: if `owner.release` panicked, the callback was
+    /// consumed by the panic, its borrow accounting was still returned
+    /// (`outstanding()` was decremented), and this method stays `false`
+    /// permanently; a later internal finish is a no-op. The panic is
+    /// re-raised only after the retirement batch is consistent.
     pub fn released(&self) -> bool {
         self.released.load(Ordering::Acquire)
     }
 
     /// Allocation-wide live borrow count in this domain, including overlapping
     /// imports. Imports made by independent runtimes belong to their own
-    /// per-domain registries and are not counted here.
+    /// per-domain registries and are not counted here. A panicking release
+    /// still decrements this count even though [`released`](Self::released)
+    /// stays `false`.
     pub fn outstanding(&self) -> usize {
         self.record.outstanding()
     }
@@ -295,9 +312,11 @@ impl ForeignAllocation {
 
     /// Invoke the owner's release callback and update borrow accounting.
     ///
-    /// A panicking callback is caught so `released` and borrow accounting are
-    /// never skipped; the panic payload is returned so the caller can re-raise
-    /// it only after the whole retirement batch is consistent.
+    /// A panicking callback is caught so borrow accounting is never skipped; the
+    /// panic payload is returned so the caller can re-raise it only after the
+    /// whole retirement batch is consistent. In that panic case the callback was
+    /// already consumed, `retired` is set, borrow accounting is returned, and
+    /// `released()` remains `false` permanently; a second call is a no-op.
     pub(crate) fn finish(&self) -> Option<Box<dyn std::any::Any + Send>> {
         if self.retired.swap(true, Ordering::AcqRel) {
             return None;
