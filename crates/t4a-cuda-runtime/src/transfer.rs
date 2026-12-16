@@ -485,7 +485,7 @@ fn copy_same_device(
             sys::CUevent_wait_flags::CU_EVENT_WAIT_DEFAULT,
         )
     } {
-        src.quarantine(source.device_ptr());
+        src.quarantine(source.alloc());
         src.mark_broken("cuStreamWaitEvent failed during copy admission");
         // SAFETY: nothing else references this event.
         unsafe {
@@ -503,26 +503,26 @@ fn copy_same_device(
             dst.stream(),
         )
     } {
-        src.quarantine(source.device_ptr());
+        src.quarantine(source.alloc());
         src.mark_broken("cuMemcpyDtoDAsync failed during copy admission");
         return Err(Error::from_driver("cuMemcpyDtoDAsync", error));
     }
     // Every post-enqueue failure must still order the source behind the copy.
     if let Err(error) = fault_point(FaultPoint::BeforeEventRecord) {
-        src.quarantine(source.device_ptr());
+        src.quarantine(source.alloc());
         src.mark_broken(error.to_string());
         return Err(error);
     }
     let done = match dst.retirement().record_completion(dst.stream()) {
         Ok(event) => event,
         Err(error) => {
-            src.quarantine(source.device_ptr());
+            src.quarantine(source.alloc());
             src.mark_broken(error.to_string());
             return Err(error);
         }
     };
     if let Err(error) = fault_point(FaultPoint::BeforeSourceBackWait) {
-        src.quarantine(source.device_ptr());
+        src.quarantine(source.alloc());
         src.mark_broken(error.to_string());
         return Err(error);
     }
@@ -543,7 +543,7 @@ fn copy_same_device(
         }
     };
     if let Err(error) = back_wait {
-        src.quarantine(source.device_ptr());
+        src.quarantine(source.alloc());
         src.mark_broken("source back-wait failed after copy admission");
         return Err(error);
     }
@@ -599,7 +599,7 @@ fn copy_staged(
             match src.retirement().record_completion(src.stream()) {
                 Ok(event) => event,
                 Err(error) => {
-                    src.quarantine(source.device_ptr());
+                    src.quarantine(source.alloc());
                     src.mark_broken(error.to_string());
                     admission.abandon_chunk(chunk);
                     return Err(error);
@@ -621,7 +621,7 @@ fn copy_staged(
                 sys::CUevent_wait_flags::CU_EVENT_WAIT_DEFAULT,
             )
         } {
-            src.quarantine(source.device_ptr());
+            src.quarantine(source.alloc());
             src.mark_broken("cross-device cuStreamWaitEvent failed");
             admission.abandon_chunk(chunk);
             return Err(Error::from_driver("cuStreamWaitEvent", error));
@@ -638,7 +638,7 @@ fn copy_staged(
         }
         .result();
         if let Err(error) = copied {
-            src.quarantine(source.device_ptr());
+            src.quarantine(source.alloc());
             src.mark_broken("staged cuMemcpyHtoDAsync failed");
             admission.abandon_chunk(chunk);
             return Err(Error::from_driver("cuMemcpyHtoDAsync", error));
@@ -649,7 +649,7 @@ fn copy_staged(
             // source witness alive so its event is not destroyed under a wait.
             admission.abandon_chunk(chunk);
             std::mem::forget(witness);
-            src.quarantine(source.device_ptr());
+            src.quarantine(source.alloc());
             dst.mark_broken(error.to_string());
             return Err(error);
         }

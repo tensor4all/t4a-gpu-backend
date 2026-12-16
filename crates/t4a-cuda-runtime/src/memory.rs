@@ -9,9 +9,10 @@
 //! A domain created with a [`DeviceAllocator`] creates no pool: its buffers come from the
 //! allocator and go back to it, in the same stream order.
 
+use std::collections::{HashMap, VecDeque};
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use cudarc::driver::result as drv;
 use cudarc::driver::sys;
@@ -19,6 +20,7 @@ use cudarc::driver::sys;
 use crate::allocator::DeviceAllocator;
 use crate::context::{ContextHolder, CtxScope};
 use crate::error::{Error, Result};
+use crate::foreign::{self, ForeignAllocation, ForeignBorrowRecord, ForeignOwner};
 use crate::retirement::{Limits, Retirement, RetirementStats};
 
 static NEXT_DOMAIN_ID: AtomicU64 = AtomicU64::new(1);
@@ -126,6 +128,10 @@ pub struct Stats {
     pub live_allocations: usize,
     /// Live device bytes.
     pub live_bytes: usize,
+    /// Live imported foreign allocations (excluded from owned accounting).
+    pub foreign_live: usize,
+    /// Live imported foreign span bytes (excluded from owned accounting).
+    pub foreign_live_bytes: usize,
     /// Device memory currently used by the runtime pool.
     pub pool_used_bytes: u64,
     /// Device memory currently reserved by the runtime pool from the driver.
@@ -151,9 +157,31 @@ pub struct Stats {
 struct DomainState {
     live_allocations: usize,
     live_bytes: usize,
-    /// Quarantined allocations and their byte length (0 until the last handle drops).
-    quarantined: Vec<(sys::CUdeviceptr, usize)>,
+    foreign_live: usize,
+    foreign_live_bytes: usize,
+    /// Quarantined owned allocations and their byte length (0 until the last handle drops).
+    quarantined_pool: Vec<(sys::CUdeviceptr, usize)>,
+    /// Quarantined foreign allocations whose completion could not be proved.
+    quarantined_foreign: Vec<Arc<AllocInner>>,
+    /// Foreign allocations waiting for their stream completion event.
+    foreign_retirements: VecDeque<ForeignRetirement>,
+    /// Allocation-wide borrow records keyed by `(device, base)`.
+    foreign_allocations: HashMap<(usize, u64), Weak<ForeignBorrowRecord>>,
     broken: Option<String>,
+}
+
+struct ForeignRetirement {
+    event: Option<sys::CUevent>,
+    inner: Arc<AllocInner>,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct StubForeign {
+    pub(crate) next_event: u64,
+    pub(crate) completed: std::collections::HashSet<u64>,
+    pub(crate) fail_record: Option<String>,
+    pub(crate) fail_query: Option<String>,
 }
 
 /// One execution domain: stream, pool and allocation identity.
@@ -173,6 +201,8 @@ pub(crate) struct Domain {
     state: Mutex<DomainState>,
     #[cfg(test)]
     stub: bool,
+    #[cfg(test)]
+    stub_foreign: Option<Arc<Mutex<StubForeign>>>,
 }
 
 // SAFETY: handles are context-scoped, never thread-affine, and every CUDA call
@@ -247,11 +277,18 @@ impl Domain {
             state: Mutex::new(DomainState {
                 live_allocations: 0,
                 live_bytes: 0,
-                quarantined: Vec::new(),
+                foreign_live: 0,
+                foreign_live_bytes: 0,
+                quarantined_pool: Vec::new(),
+                quarantined_foreign: Vec::new(),
+                foreign_retirements: VecDeque::new(),
+                foreign_allocations: HashMap::new(),
                 broken: None,
             }),
             #[cfg(test)]
             stub: false,
+            #[cfg(test)]
+            stub_foreign: None,
         })
     }
 
@@ -267,10 +304,16 @@ impl Domain {
             state: Mutex::new(DomainState {
                 live_allocations: 0,
                 live_bytes: 0,
-                quarantined: Vec::new(),
+                foreign_live: 0,
+                foreign_live_bytes: 0,
+                quarantined_pool: Vec::new(),
+                quarantined_foreign: Vec::new(),
+                foreign_retirements: VecDeque::new(),
+                foreign_allocations: HashMap::new(),
                 broken: None,
             }),
             stub: true,
+            stub_foreign: Some(Arc::new(Mutex::new(StubForeign::default()))),
         })
     }
 
@@ -320,12 +363,299 @@ impl Domain {
             .get_or_insert(detail);
     }
 
-    /// Keep an allocation alive even though its foreign reader is unconfirmed.
-    pub(crate) fn quarantine(&self, ptr: sys::CUdeviceptr) {
+    /// Keep an allocation alive even though its reader is unconfirmed.
+    pub(crate) fn quarantine(&self, alloc: &Alloc) {
+        let inner = alloc.inner_arc();
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if !state.quarantined.iter().any(|&(p, _)| p == ptr) {
-            state.quarantined.push((ptr, 0));
+        match alloc.origin() {
+            AllocOrigin::Owned => {
+                let ptr = inner.ptr();
+                if !state.quarantined_pool.iter().any(|&(p, _)| p == ptr) {
+                    state.quarantined_pool.push((ptr, 0));
+                }
+            }
+            AllocOrigin::Foreign(_) => {
+                if !state
+                    .quarantined_foreign
+                    .iter()
+                    .any(|existing| Arc::ptr_eq(existing, &inner))
+                {
+                    state.quarantined_foreign.push(inner);
+                }
+            }
         }
+    }
+
+    pub(crate) fn accept_foreign(
+        self: &Arc<Self>,
+        ptr: u64,
+        bytes: usize,
+        align: usize,
+        owner: Box<dyn ForeignOwner>,
+        base: u64,
+        range_bytes: usize,
+    ) -> (Buffer, Arc<ForeignAllocation>) {
+        let ordinal = self.ordinal();
+        let record = {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let record = if bytes == 0 {
+                foreign::new_borrow_record(ordinal, 0, 0)
+            } else {
+                let key = (ordinal, base);
+                let existing = state.foreign_allocations.get(&key).and_then(Weak::upgrade);
+                match existing {
+                    Some(record) if record.outstanding() > 0 => record,
+                    _ => {
+                        let record = foreign::new_borrow_record(ordinal, base, range_bytes);
+                        state
+                            .foreign_allocations
+                            .insert(key, Arc::downgrade(&record));
+                        record
+                    }
+                }
+            };
+            record.acquire();
+            state.foreign_live += 1;
+            state.foreign_live_bytes += bytes;
+            record
+        };
+        foreign::make_foreign_buffer(
+            Arc::clone(self),
+            ptr,
+            bytes,
+            align,
+            owner,
+            foreign::ValidatedForeign { base, range_bytes },
+            record,
+        )
+    }
+
+    fn quarantined_foreign_inner(&self, inner: Arc<AllocInner>) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if !state
+            .quarantined_foreign
+            .iter()
+            .any(|existing| Arc::ptr_eq(existing, &inner))
+        {
+            state.quarantined_foreign.push(inner);
+        }
+    }
+
+    /// Record a foreign import's retirement and enqueue it for stream-ordered release.
+    pub(crate) fn retire_foreign(&self, inner: Arc<AllocInner>) {
+        let bytes = inner.bytes();
+        {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.foreign_live = state.foreign_live.saturating_sub(1);
+            state.foreign_live_bytes = state.foreign_live_bytes.saturating_sub(bytes);
+        }
+        if self
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .quarantined_foreign
+            .iter()
+            .any(|existing| Arc::ptr_eq(existing, &inner))
+        {
+            return;
+        }
+        if let Some(detail) = self.broken() {
+            self.mark_broken(detail);
+            self.quarantined_foreign_inner(inner);
+            return;
+        }
+        let event = if bytes == 0 {
+            None
+        } else {
+            match self.record_foreign_event() {
+                Ok(event) => Some(event),
+                Err(error) => {
+                    self.mark_broken(error.to_string());
+                    self.quarantined_foreign_inner(inner);
+                    return;
+                }
+            }
+        };
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state
+            .quarantined_foreign
+            .iter()
+            .any(|existing| Arc::ptr_eq(existing, &inner))
+        {
+            drop(state);
+            self.destroy_foreign_event(event);
+            return;
+        }
+        state
+            .foreign_retirements
+            .push_back(ForeignRetirement { event, inner });
+    }
+
+    fn record_foreign_event(&self) -> Result<sys::CUevent> {
+        #[cfg(test)]
+        if self.stub {
+            let mut stub = self
+                .stub_foreign
+                .as_ref()
+                .expect("stub domain has foreign state")
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(detail) = stub.fail_record.take() {
+                return Err(Error::Async { detail });
+            }
+            let token = stub.next_event.max(1);
+            stub.next_event = token + 1;
+            return Ok(token as usize as sys::CUevent);
+        }
+        let _scope = self.scope()?;
+        self.retirement().record_completion(self.stream)
+    }
+
+    fn query_foreign_event(&self, event: sys::CUevent) -> std::result::Result<bool, String> {
+        #[cfg(test)]
+        if self.stub {
+            let mut stub = self
+                .stub_foreign
+                .as_ref()
+                .expect("stub domain has foreign state")
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(detail) = stub.fail_query.take() {
+                return Err(detail);
+            }
+            let token = event as usize as u64;
+            return Ok(stub.completed.contains(&token));
+        }
+        let _scope = self.scope().map_err(|error| error.to_string())?;
+        // SAFETY: the event was created for this domain's context and is owned
+        // by the front retirement entry.
+        match unsafe { drv::event::query(event) } {
+            Ok(()) => Ok(true),
+            Err(error) if error.0 == sys::CUresult::CUDA_ERROR_NOT_READY => Ok(false),
+            Err(error) => Err(format!("foreign retirement event: {error}")),
+        }
+    }
+
+    fn destroy_foreign_event(&self, event: Option<sys::CUevent>) {
+        let Some(event) = event else {
+            return;
+        };
+        #[cfg(test)]
+        if self.stub {
+            let mut stub = self
+                .stub_foreign
+                .as_ref()
+                .expect("stub domain has foreign state")
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            stub.completed.remove(&(event as usize as u64));
+            return;
+        }
+        if let Ok(_scope) = self.scope() {
+            // SAFETY: the event belongs to this domain and its wait has completed.
+            unsafe {
+                let _ = drv::event::destroy(event);
+            }
+        }
+    }
+
+    fn finish_foreign_inner(&self, inner: Arc<AllocInner>) {
+        if let Some(allocation) = inner.foreign_allocation() {
+            allocation.finish();
+        }
+        drop(inner);
+    }
+
+    fn quarantine_pending_foreign(&self) {
+        let entries = {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            std::mem::take(&mut state.foreign_retirements)
+        };
+        for entry in entries {
+            self.destroy_foreign_event(entry.event);
+            self.quarantined_foreign_inner(entry.inner);
+        }
+    }
+
+    /// Drain completed foreign retirements, releasing owners outside domain locks.
+    pub(crate) fn drain_foreign(&self) -> Result<()> {
+        let has_work = {
+            let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            !state.foreign_retirements.is_empty()
+        };
+        if !has_work {
+            return Ok(());
+        }
+        let _scope = self.scope()?;
+        loop {
+            if let Some(detail) = self.broken() {
+                self.quarantine_pending_foreign();
+                return Err(Error::Broken { detail });
+            }
+            let front_event = {
+                let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                match state.foreign_retirements.front() {
+                    Some(entry) => Some(entry.event),
+                    None => return Ok(()),
+                }
+            };
+            let event = match front_event {
+                Some(Some(event)) => event,
+                Some(None) => {
+                    let entry = {
+                        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                        state.foreign_retirements.pop_front()
+                    };
+                    if let Some(entry) = entry {
+                        self.finish_foreign_inner(entry.inner);
+                    }
+                    continue;
+                }
+                None => return Ok(()),
+            };
+            let ready = match self.query_foreign_event(event) {
+                Ok(ready) => ready,
+                Err(detail) => {
+                    let entry = {
+                        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                        state.foreign_retirements.pop_front()
+                    };
+                    if let Some(entry) = entry {
+                        self.destroy_foreign_event(entry.event);
+                        self.quarantined_foreign_inner(entry.inner);
+                    }
+                    self.mark_broken(detail.clone());
+                    return Err(Error::Async { detail });
+                }
+            };
+            if !ready {
+                return Ok(());
+            }
+            let entry = {
+                let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                let matches =
+                    state.foreign_retirements.front().map(|entry| entry.event) == Some(Some(event));
+                if matches {
+                    state.foreign_retirements.pop_front()
+                } else {
+                    None
+                }
+            };
+            let Some(entry) = entry else {
+                continue;
+            };
+            self.destroy_foreign_event(entry.event);
+            self.finish_foreign_inner(entry.inner);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stub_foreign_state(&self) -> Arc<Mutex<StubForeign>> {
+        Arc::clone(
+            self.stub_foreign
+                .as_ref()
+                .expect("stub domain has foreign state"),
+        )
     }
 
     /// Allocate `bytes` from the runtime pool in stream order.
@@ -370,7 +700,7 @@ impl Domain {
         }
         {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(entry) = state.quarantined.iter_mut().find(|(p, _)| *p == ptr) {
+            if let Some(entry) = state.quarantined_pool.iter_mut().find(|(p, _)| *p == ptr) {
                 // An earlier failure could not prove that a foreign read ended.
                 entry.1 = bytes;
                 return;
@@ -407,22 +737,34 @@ impl Domain {
 
     fn quarantine_bytes(&self, ptr: sys::CUdeviceptr, bytes: usize) {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        match state.quarantined.iter_mut().find(|(p, _)| *p == ptr) {
+        match state.quarantined_pool.iter_mut().find(|(p, _)| *p == ptr) {
             Some(entry) => entry.1 = bytes,
-            None => state.quarantined.push((ptr, bytes)),
+            None => state.quarantined_pool.push((ptr, bytes)),
         }
     }
 
     /// Retire completed work and report observed asynchronous failures.
     pub(crate) fn observe(&self) -> Result<()> {
-        let _scope = self.scope()?;
-        self.retirement().observe(self.stream)
+        let result = {
+            let _scope = self.scope()?;
+            self.retirement().observe(self.stream)
+        };
+        let foreign = self.drain_foreign();
+        result.and(foreign)
     }
 
     /// Observation that only reports readiness once upstream witnesses resolve.
     pub(crate) fn observe_gated(&self) -> Result<bool> {
-        let _scope = self.scope()?;
-        self.retirement().observe_gated(self.stream)
+        let result = {
+            let _scope = self.scope()?;
+            self.retirement().observe_gated(self.stream)
+        };
+        let foreign = self.drain_foreign();
+        match (result, foreign) {
+            (Err(error), _) => Err(error),
+            (Ok(_), Err(error)) => Err(error),
+            (Ok(ready), Ok(())) => Ok(ready),
+        }
     }
 
     pub(crate) fn synchronize(&self) -> Result<()> {
@@ -432,8 +774,12 @@ impl Domain {
             std::thread::yield_now();
         }
         // SAFETY: the stream belongs to this domain.
-        unsafe { drv::stream::synchronize(self.stream) }
-            .map_err(Error::driver("cuStreamSynchronize"))
+        let synced = unsafe { drv::stream::synchronize(self.stream) }
+            .map_err(Error::driver("cuStreamSynchronize"));
+        if synced.is_ok() {
+            self.drain_foreign()?;
+        }
+        synced
     }
 
     pub(crate) fn trim_pool(&self, keep_bytes: usize) -> Result<()> {
@@ -456,6 +802,8 @@ impl Domain {
             pool_id: self.pool as usize as u64,
             live_allocations: state.live_allocations,
             live_bytes: state.live_bytes,
+            foreign_live: state.foreign_live,
+            foreign_live_bytes: state.foreign_live_bytes,
             pool_used_bytes: used,
             pool_reserved_bytes: reserved,
             pending_bytes: self.retirement().pending_bytes_hint(),
@@ -499,6 +847,46 @@ impl Drop for Domain {
     fn drop(&mut self) {
         #[cfg(test)]
         if self.stub {
+            let broken = {
+                let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                state.broken.is_some() || self.retirement().broken().is_some()
+            };
+            if !broken {
+                let events: Vec<u64> = {
+                    let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    state
+                        .foreign_retirements
+                        .iter()
+                        .filter_map(|entry| entry.event.map(|event| event as usize as u64))
+                        .collect()
+                };
+                if let Some(stub) = &self.stub_foreign {
+                    let mut stub = stub.lock().unwrap_or_else(|p| p.into_inner());
+                    stub.completed.extend(events);
+                }
+                let _ = self.drain_foreign();
+                let quarantined = {
+                    let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    std::mem::take(&mut state.quarantined_foreign)
+                };
+                for inner in quarantined {
+                    self.finish_foreign_inner(inner);
+                }
+                return;
+            }
+            let leaked: Vec<Arc<AllocInner>> = {
+                let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                let mut leaked = std::mem::take(&mut state.quarantined_foreign);
+                leaked.extend(
+                    std::mem::take(&mut state.foreign_retirements)
+                        .into_iter()
+                        .map(|entry| entry.inner),
+                );
+                leaked
+            };
+            for inner in leaked {
+                std::mem::forget(inner);
+            }
             return;
         }
         // SAFETY: this is the last reference to the domain. All buffers, modules
@@ -509,22 +897,25 @@ impl Drop for Domain {
                 let sync_ok = unsafe { drv::stream::synchronize(self.stream) }
                     .map_err(Error::driver("cuStreamSynchronize"))
                     .is_ok();
-                let broken = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .broken
-                    .is_some();
-                // A local synchronisation alone does not prove that foreign
-                // witnesses resolved or that retirement is empty.
+                let foreign_ok = self.drain_foreign().is_ok();
                 let drained_retirement = self.retirement().observe(self.stream).is_ok()
                     && self.retirement().is_drained();
-                if sync_ok && !broken && drained_retirement {
-                    let quarantined = {
+                let (broken, foreign_remaining) = {
+                    let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    (
+                        state.broken.is_some() || self.retirement().broken().is_some(),
+                        !state.foreign_retirements.is_empty(),
+                    )
+                };
+                if sync_ok && !broken && drained_retirement && foreign_ok && !foreign_remaining {
+                    let (quarantined_pool, quarantined_foreign) = {
                         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                        std::mem::take(&mut state.quarantined)
+                        (
+                            std::mem::take(&mut state.quarantined_pool),
+                            std::mem::take(&mut state.quarantined_foreign),
+                        )
                     };
-                    for (ptr, bytes) in quarantined {
+                    for (ptr, bytes) in quarantined_pool {
                         match &self.allocator {
                             // The stream completed, so nothing can still read it.
                             Some(allocator) => {
@@ -539,6 +930,11 @@ impl Drop for Domain {
                     if let Some(allocator) = &self.allocator {
                         allocator.close();
                     }
+                    // Completion is proven and the domain is clean; a quarantined
+                    // foreign owner may now be released.
+                    for inner in quarantined_foreign {
+                        self.finish_foreign_inner(inner);
+                    }
                     true
                 } else {
                     false
@@ -549,8 +945,21 @@ impl Drop for Domain {
         let _scope = self.scope();
         if !drained {
             // Completion could not be proved. Retain (leak) the whole resource
-            // bundle rather than releasing pinned staging, modules or the
-            // context underneath work that may still be running.
+            // bundle rather than releasing pinned staging, modules, foreign
+            // owners or the context underneath work that may still be running.
+            let leaked: Vec<Arc<AllocInner>> = {
+                let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                let mut leaked = std::mem::take(&mut state.quarantined_foreign);
+                leaked.extend(
+                    std::mem::take(&mut state.foreign_retirements)
+                        .into_iter()
+                        .map(|entry| entry.inner),
+                );
+                leaked
+            };
+            for inner in leaked {
+                std::mem::forget(inner);
+            }
             std::mem::forget(Arc::clone(&self.holder));
             if let Some(retirement) = self.retirement.take() {
                 std::mem::forget(retirement);
@@ -616,33 +1025,114 @@ fn check_allocated_ptr(
     Ok(ptr)
 }
 
-/// The allocation behind a buffer, freed in stream order when dropped.
-pub(crate) struct Alloc {
+pub(crate) enum AllocOrigin {
+    Owned,
+    Foreign(Arc<ForeignAllocation>),
+}
+
+/// The allocation itself, independent of any [`Domain`] so external retirement
+/// records can retain it without creating a reference cycle.
+pub(crate) struct AllocInner {
     ptr: sys::CUdeviceptr,
     bytes: usize,
+    origin: AllocOrigin,
+}
+
+impl AllocInner {
+    fn owned(ptr: sys::CUdeviceptr, bytes: usize) -> Self {
+        Self {
+            ptr,
+            bytes,
+            origin: AllocOrigin::Owned,
+        }
+    }
+
+    pub(crate) fn foreign(
+        ptr: sys::CUdeviceptr,
+        bytes: usize,
+        allocation: Arc<ForeignAllocation>,
+    ) -> Self {
+        Self {
+            ptr,
+            bytes,
+            origin: AllocOrigin::Foreign(allocation),
+        }
+    }
+
+    fn ptr(&self) -> sys::CUdeviceptr {
+        self.ptr
+    }
+
+    fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub(crate) fn foreign_allocation(&self) -> Option<&Arc<ForeignAllocation>> {
+        match &self.origin {
+            AllocOrigin::Foreign(allocation) => Some(allocation),
+            AllocOrigin::Owned => None,
+        }
+    }
+}
+
+/// The allocation behind a buffer plus its owning domain.
+pub(crate) struct Alloc {
+    inner: Arc<AllocInner>,
     domain: Arc<Domain>,
 }
 
 impl Alloc {
     pub(crate) fn new(ptr: sys::CUdeviceptr, bytes: usize, domain: Arc<Domain>) -> Self {
-        Self { ptr, bytes, domain }
+        Self::from_inner(Arc::new(AllocInner::owned(ptr, bytes)), domain)
+    }
+
+    pub(crate) fn from_inner(inner: Arc<AllocInner>, domain: Arc<Domain>) -> Self {
+        Self { inner, domain }
     }
 
     pub(crate) fn ptr(&self) -> sys::CUdeviceptr {
-        self.ptr
+        self.inner.ptr()
     }
 
     pub(crate) fn domain(&self) -> &Arc<Domain> {
         &self.domain
     }
+
+    pub(crate) fn origin(&self) -> &AllocOrigin {
+        &self.inner.origin
+    }
+
+    pub(crate) fn inner_arc(&self) -> Arc<AllocInner> {
+        Arc::clone(&self.inner)
+    }
+
+    pub(crate) fn is_foreign(&self) -> bool {
+        matches!(self.inner.origin, AllocOrigin::Foreign(_))
+    }
+
+    pub(crate) fn is_unique(&self) -> bool {
+        Arc::strong_count(&self.inner) == 1
+    }
+
+    pub(crate) fn foreign_allocation(&self) -> Option<&Arc<ForeignAllocation>> {
+        self.inner.foreign_allocation()
+    }
 }
 
 impl Drop for Alloc {
     fn drop(&mut self) {
-        self.domain.release(self.ptr, self.bytes);
+        if Arc::strong_count(&self.inner) != 1 {
+            return;
+        }
+        match &self.inner.origin {
+            AllocOrigin::Owned => self.domain.release(self.inner.ptr(), self.inner.bytes()),
+            AllocOrigin::Foreign(_) => {
+                let inner = Arc::clone(&self.inner);
+                self.domain.retire_foreign(inner);
+            }
+        }
     }
 }
-
 /// Check `offset + required <= len` with overflow detection.
 pub(crate) fn check_span(len: usize, offset: usize, required: usize) -> Result<()> {
     match offset.checked_add(required) {

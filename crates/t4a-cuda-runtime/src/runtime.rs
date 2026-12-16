@@ -13,6 +13,10 @@ use crate::allocator::DeviceAllocator;
 use crate::compile::{Artifact, ArtifactCache, CompileRequest};
 use crate::context::ContextHolder;
 use crate::error::{Error, Result};
+use crate::foreign::{
+    import_foreign_with, DriverProbe, ForeignAllocation, ForeignImportError, ForeignImportRejected,
+    ForeignOwner, ReadyOn,
+};
 use crate::kernel::{self, Arg, BoundFunction, LaunchConfig, ModuleCache};
 use crate::memory::{Alloc, Buffer, Config, Domain, Stats, UninitBuffer};
 use crate::raw::{self, RawResource, RawScope};
@@ -130,6 +134,54 @@ impl Runtime {
         self.domain.as_ref().ok_or(Error::Closed)
     }
 
+    /// Import a read-only device allocation owned by another library.
+    ///
+    /// The returned [`Buffer`] belongs to this runtime's allocation domain and
+    /// can be used by reads, transfers and kernel/raw launch paths. It is never
+    /// returned to the runtime pool or a `DeviceAllocator`. The producer's
+    /// `owner` is retained until every admitted use has completed and is then
+    /// released exactly once on a host drain thread. On rejection the owner is
+    /// returned unconsumed inside [`ForeignImportRejected`].
+    ///
+    /// # Safety
+    ///
+    /// If `bytes > 0`, `ptr..ptr + bytes` must remain valid device memory in
+    /// this runtime's device and same-process primary context until
+    /// `owner.release` is called. For `ReadyOn::from_raw_stream` or
+    /// `ReadyOn::from_raw_event`, the raw handle must satisfy that constructor's
+    /// contract.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForeignImportRejected`] carrying a typed
+    /// [`ForeignImportError`] (null/invalid pointer, non-device memory, wrong
+    /// device or context, conflicting context evidence, out-of-range span,
+    /// invalid/misaligned pointer, or closed/broken runtime) and the unconsumed
+    /// owner.
+    pub unsafe fn import_foreign<O: ForeignOwner + 'static>(
+        &self,
+        ptr: u64,
+        bytes: usize,
+        align: usize,
+        ready: ReadyOn,
+        owner: O,
+    ) -> std::result::Result<(Buffer, Arc<ForeignAllocation>), ForeignImportRejected<O>> {
+        let domain = match self.domain() {
+            Ok(domain) => domain,
+            Err(_) => {
+                return Err(ForeignImportRejected {
+                    error: ForeignImportError::Closed,
+                    owner,
+                })
+            }
+        };
+        // Best effort poll before checking state: a drain failure marks the
+        // domain broken and is reported by the state check below.
+        let _ = domain.drain_foreign();
+        // SAFETY: forwarded to the caller's documented contract.
+        unsafe { import_foreign_with(domain, ptr, bytes, align, ready, owner, &DriverProbe) }
+    }
+
     /// Allocate device memory whose contents are not initialised.
     ///
     /// # Errors
@@ -139,6 +191,7 @@ impl Runtime {
     /// [`Error::Broken`] after an earlier unrecoverable failure.
     pub fn alloc_uninit(&mut self, bytes: usize, alignment: usize) -> Result<UninitBuffer> {
         let domain = self.domain()?.clone();
+        domain.drain_foreign()?;
         validate_alignment(alignment)?;
         let ptr = domain.allocate(bytes, alignment)?;
         Ok(UninitBuffer::from_parts(
@@ -156,6 +209,7 @@ impl Runtime {
     /// cannot be enqueued.
     pub fn alloc_zeroed(&mut self, bytes: usize, alignment: usize) -> Result<Buffer> {
         let domain = self.domain()?.clone();
+        domain.drain_foreign()?;
         validate_alignment(alignment)?;
         let ptr = domain.allocate(bytes, alignment)?;
         let alloc = Alloc::new(ptr, bytes, domain);
@@ -185,6 +239,7 @@ impl Runtime {
     /// [`Error::Driver`] for a failing driver call.
     pub fn alloc_pinned(&mut self, bytes: usize) -> Result<PinnedHostBuffer> {
         let domain = self.domain()?.clone();
+        domain.drain_foreign()?;
         PinnedHostBuffer::new(domain.holder(), bytes)
     }
 
@@ -198,6 +253,7 @@ impl Runtime {
     /// [`Error::OutOfMemory`], [`Error::Driver`], or [`Error::Broken`].
     pub fn upload(&mut self, data: &[u8]) -> Result<Buffer> {
         let domain = self.domain()?.clone();
+        domain.drain_foreign()?;
         transfer::upload(&domain, data)
     }
 
@@ -208,6 +264,7 @@ impl Runtime {
     /// As [`Runtime::upload`].
     pub fn upload_owned(&mut self, pinned: PinnedHostBuffer) -> Result<Buffer> {
         let domain = self.domain()?.clone();
+        domain.drain_foreign()?;
         transfer::upload_owned(&domain, pinned)
     }
 
@@ -219,6 +276,7 @@ impl Runtime {
     /// [`Error::Driver`], [`Error::OutOfMemory`] or [`Error::Broken`].
     pub fn download(&mut self, buffer: &Buffer) -> Result<PendingDownload> {
         let domain = self.domain()?.clone();
+        domain.drain_foreign()?;
         transfer::download(&domain, buffer)
     }
 
@@ -238,6 +296,8 @@ impl Runtime {
     ) -> Result<(Buffer, Completion, CopyRoute)> {
         let dst = self.domain()?.clone();
         let src = source_owner.domain()?.clone();
+        dst.drain_foreign()?;
+        src.drain_foreign()?;
         transfer::copy_between(&src, &dst, source, self.config.force_staged_route)
     }
 
@@ -269,6 +329,7 @@ impl Runtime {
         if let Some(detail) = domain.broken() {
             return Err(Error::Broken { detail });
         }
+        domain.drain_foreign()?;
         let _scope = domain.scope()?;
         let event = domain.retirement().record_completion(domain.stream())?;
         Ok(Completion::new(domain, event))
@@ -415,6 +476,7 @@ impl Runtime {
     /// [`Error::Broken`].
     pub fn bind(&mut self, artifact: &Arc<Artifact>, entry: &str) -> Result<BoundFunction> {
         let domain = self.domain()?.clone();
+        domain.drain_foreign()?;
         match kernel::bind(&domain, &mut self.modules, artifact, entry) {
             Ok(function) => Ok(function),
             Err(Error::Driver { source, .. }) => {
@@ -469,6 +531,7 @@ impl Runtime {
         args: &[Arg<'_>],
     ) -> Result<()> {
         let domain = self.domain()?.clone();
+        domain.drain_foreign()?;
         // SAFETY: forwarded to the caller's contract.
         unsafe { kernel::launch(&domain, function, config, args) }
     }
@@ -492,6 +555,7 @@ impl Runtime {
         closure: impl FnOnce(RawScope<'_>) -> R,
     ) -> Result<R> {
         let domain = self.domain()?.clone();
+        domain.drain_foreign()?;
         // SAFETY: forwarded to the caller's contract.
         unsafe { raw::with_raw(&domain, resources, closure) }
     }

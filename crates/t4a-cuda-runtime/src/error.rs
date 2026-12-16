@@ -107,6 +107,12 @@ pub enum Error {
     /// The buffer belongs to another allocation domain.
     #[error("buffer belongs to a different allocation domain")]
     ForeignDomain,
+    /// The operation requires write authority over a read-only (imported) buffer.
+    #[error("{op}: buffer is read-only")]
+    ReadOnlyStorage {
+        /// The checked operation that attempted the write.
+        op: &'static str,
+    },
     /// The runtime has already been closed.
     #[error("the runtime has been closed")]
     Closed,

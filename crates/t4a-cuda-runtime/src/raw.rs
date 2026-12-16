@@ -158,6 +158,50 @@ impl RawScope<'_> {
         self.register_alloc(buffer.alloc())
     }
 
+    /// Register `buffer` as a write destination with this scope and return its
+    /// device pointer. Imported read-only buffers are refused before any device
+    /// work is submitted.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ForeignDomain`] for a buffer of another runtime and
+    /// [`Error::ReadOnlyStorage`] for an imported read-only buffer.
+    pub fn register_write(&self, buffer: &Buffer) -> Result<u64> {
+        if buffer.is_read_only() {
+            return Err(Error::ReadOnlyStorage {
+                op: "RawScope::register_write",
+            });
+        }
+        self.register_alloc(buffer.alloc())
+    }
+
+    /// Device pointer of a buffer registered with this scope as a write
+    /// destination. Imported read-only buffers are refused before submission.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ForeignDomain`] for a buffer of another runtime,
+    /// [`Error::ReadOnlyStorage`] for an imported read-only buffer, and
+    /// [`Error::InvalidArgument`] for a same-runtime buffer that was not listed
+    /// in `resources`.
+    pub fn device_ptr_write(&self, buffer: &Buffer) -> Result<u64> {
+        if !Arc::ptr_eq(buffer.alloc().domain(), self.domain) {
+            return Err(Error::ForeignDomain);
+        }
+        if buffer.is_read_only() {
+            return Err(Error::ReadOnlyStorage {
+                op: "RawScope::device_ptr_write",
+            });
+        }
+        let pointer = buffer.device_ptr() as usize;
+        if !self.registered.borrow().contains(&pointer) {
+            return Err(Error::invalid(
+                "buffer was not registered with this raw scope",
+            ));
+        }
+        Ok(pointer as u64)
+    }
+
     /// Device pointer of a checked `offset..offset + len` span of a registered
     /// buffer.
     pub fn device_ptr_range(&self, buffer: &Buffer, offset: usize, len: usize) -> Result<u64> {
