@@ -282,6 +282,112 @@ Validation performed on this branch (A100 80GB PCIe, driver 580.126.09, CUDA 12.
 Not implemented, deliberately: peer-to-peer fast path, persisted artifacts, CUDA Graphs, NCCL, vendor-adapter
 test, tenferro adoption. The kernel emitter/catalog stays in `t4a-cuda-kernels`.
 
+## 10. Read-only foreign buffer imports (issue #25)
+
+`Buffer` now splits allocation ownership from domain ownership: `AllocInner` holds the pointer, byte
+length and `AllocOrigin` and holds **no** `Arc<Domain>`, while `Buffer`/`Alloc` keeps the owning
+`Arc<Domain>`. This is what lets the domain's retirement queue hold `Arc<AllocInner>` without forming
+a reference cycle.
+
+- `AllocOrigin::Owned` keeps both existing free paths (`cuMemFreeAsync` from the explicit pool and
+  `DeviceAllocator::free`) and the existing owned live-allocation/live-byte accounting.
+- `AllocOrigin::Foreign(Arc<ForeignAllocation>)` never calls `Domain::release`, never enters the pool
+  or `DeviceAllocator` free paths, and is excluded from owned accounting. `Stats::foreign_live` and
+  `Stats::foreign_live_bytes` report imported allocations separately.
+- Foreign buffers belong to the importing runtime's domain, so `Arg::DevicePtr`,
+  `Arg::DevicePtrUninit`, `RawScope::register`, `RawScope::device_ptr` and raw launches keep their
+  domain checks unchanged. `RawScope::register_write` / `RawScope::device_ptr_write` are the checked
+  write registration gates and return `Error::ReadOnlyStorage` before submission for imported storage;
+  `Buffer::is_foreign`, `is_read_only`, `is_unique` and `foreign_allocation` expose read-only
+  authority without breaking the existing raw-pointer API. Writing to an imported buffer through raw
+  pointers or kernel arguments is forbidden by the `unsafe` contracts of `with_raw`, `launch` and
+  `RawScope::launch`; the checked write helpers do not cover those paths. Buffers declared as
+  `RawResource::Buffer` or registered dynamically with `RawScope::register`/`register_uninit` are
+  retained by owning allocation handles through closure exit (including unwind), so dropping the last
+  caller handle inside the closure cannot retire an imported owner or enqueue an owned free before
+  work enqueued later in the same closure.
+
+### Import boundary and validation
+
+```rust
+unsafe fn Runtime::import_foreign(
+    &self, ptr: u64, bytes: usize, align: usize, ready: ReadyOn, owner: O,
+) -> Result<(Buffer, Arc<ForeignAllocation>), ForeignImportRejected<O>>
+```
+
+The `unsafe` contract requires the **entire** span `ptr..ptr + bytes` to be initialized by
+producer writes ordered before the selected readiness point (`ReadyOn::synchronized` means the
+writes completed before the call; `from_raw_stream` / `from_raw_event` mean all writes covering the
+whole span are ordered on or before that stream/event). A prefix or partially written span is not
+acceptable, because every runtime read path (launch arguments, download, raw scope) may read the
+whole declared span. Writes into the imported span through raw pointers or kernel arguments are
+forbidden for the lifetime of the import; the checked write helpers do not cover those paths.
+
+`ReadyOn` is opaque: `ReadyOn::synchronized()` is the caller-completed assertion, and the `unsafe`
+`from_raw_stream` / `from_raw_event` constructors arrange a stream-ordered wait. A stream handle's
+context is checked with `cuStreamGetCtx` against the runtime primary context (stream `0` denotes the
+legacy default stream of the runtime context). CUDA has no event-context query, so event readiness
+relies on the `unsafe from_raw_event` caller contract that the event is usable in that primary
+context, and driver rejection of the wait is reported as `ContextMismatch`. Validation runs before
+any `ReadyOn` wait or `Buffer` construction. `ForeignImportError::Backpressure` is a soft admission
+bound: the capacity check and reservation are separate lock acquisitions, and live imports count
+against `max_pending_records` alongside pending retirements. In order:
+runtime open/healthy; alignment is non-zero power of two; empty spans (`bytes == 0`) skip driver
+pointer queries and readiness and still retire the owner; non-empty pointers must be non-null and
+registered; memory type must be device; `DEVICE_ORDINAL` must match; `CONTEXT` must match the
+runtime's retained primary context. When `CU_POINTER_ATTRIBUTE_CONTEXT` is the documented null
+context of stream-ordered pool memory, the approved alternative requires a non-null
+`MEMPOOL_HANDLE`, matching device ordinal and `cuMemPoolGetAccess == PROT_READWRITE` for the runtime
+device. Non-null context evidence that contradicts the runtime, or mixed/conflicting evidence, is
+rejected with `ContextMismatch` rather than falling back. Then the span is checked with
+`ptr >= base` and `ptr + bytes <= base + range_bytes` (overflow checked), followed by `ptr % align == 0`.
+
+Validation, capacity and pre-wait domain-health rejections return
+`Err(ForeignImportRejected { error, owner })` with the owner untouched: it is not boxed, dropped or
+released, and no readiness wait was issued. Readiness itself can fail: a failed stream/event wait
+returns the owner. Once a readiness wait is enqueued successfully, admission is committed and never
+returns the owner because of a later state change (for example the domain becoming broken on another
+thread); the import completes and later reads fail closed through the normal broken-domain path. The
+reported driver range (`ForeignAllocation::base` / `range_bytes`) is kept separate from the imported
+span (`Buffer` pointer/length), allowing interior spans while identity/aliasing keys on the reported
+base.
+
+`ForeignBorrowRecord` is the allocation-wide record keyed by `(device, base)`: overlapping live
+imports share it and its `outstanding()` count, while each accepted import has its own
+`ForeignAllocation` with an independent `ForeignOwner` and `released()` signal. The registry is per
+domain; `outstanding()` counts only imports made by that runtime/domain and does not include imports
+made by independent runtimes. Stale records with zero outstanding borrows are replaced on reuse of
+the same address, even if an old external handle is still held. Empty imports use fresh records with
+`base = 0`, `range_bytes = 0`.
+
+### Ordering, retirement, quarantine and teardown
+
+Dropping the last runtime handle of a foreign buffer never frees the pointer and never invokes
+`owner.release` synchronously. If the domain is healthy, it activates the primary context, records an
+event on the runtime stream (or uses a completed marker for empty spans) and queues the `AllocInner`
+on the domain's foreign-retirement queue. Poll points (`observe`, `observe_gated`, `synchronize`,
+`checkpoint` and runtime entry points) drain completed entries outside all domain locks; stream
+synchronisation and `Domain::drop` also drain them. `owner.release` runs at most once, only after the
+event completed, on the draining host thread with the runtime context active, and only after it
+returns is `ForeignAllocation::released()` set to `true` (Release/Acquire) and the outstanding borrow
+count decremented. Batch cleanup is unwind-safe: each completed entry's release callback/accounting is
+finished before a panicking callback is re-raised, so the remaining completed entries still get their
+callbacks, pending slots and borrow records. After a panicking release, `released()` stays `false`
+permanently while the borrow accounting (`outstanding()`) was already returned and a second finish is
+a no-op. `Domain::drop` proves completion (successful stream synchronisation on a healthy domain)
+before any foreign drain, quarantines/leaks unproven records instead of draining them, and catches
+panicking release callbacks so no panic escapes `Drop`.
+
+On a broken domain, or if context activation / event creation / event record / event query fails at
+retirement, the domain becomes broken and quarantines the `Arc<AllocInner>` without calling or
+dropping the owner. `copy_between` error paths quarantine foreign sources into a separate
+`quarantined_foreign` list, never into the pool quarantine list, so `Domain::drop` never passes a
+foreign pointer to `cuMemFree` or the `DeviceAllocator`. Clean non-broken teardown after a successful
+`cuStreamSynchronize` can release quarantined foreign owners only when completion is proven; otherwise
+the owner/`AllocInner` references are leaked rather than released early or freed. `ready` is ignored
+for empty imports and no CUDA event is recorded for them. No owner callback runs on a CUDA driver
+callback thread.
+
 ## References
 
 - [CUDA stream-ordered allocation and free](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/stream-ordered-memory-allocation.html); [minimum driver/runtime allocation alignment](https://docs.nvidia.com/cuda/cuda-c-programming-guide/#device-memory-accesses); [explicit pools](https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__MALLOC__ASYNC.html); [cross-context stream waits](https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__STREAM.html); [event/error semantics](https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__EVENT.html).

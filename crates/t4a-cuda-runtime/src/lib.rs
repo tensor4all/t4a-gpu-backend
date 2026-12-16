@@ -9,9 +9,13 @@
 //!
 //! - One [`Runtime`] is one execution owner: submission takes `&mut Runtime` on
 //!   the calling thread. There is no worker thread and no ambient current stream.
-//! - [`Buffer`] handles carry no submission authority. Their last `Drop` enqueues
-//!   `cuMemFreeAsync` on the owning stream, which is already ordered after every
-//!   admitted use.
+//! - [`Buffer`] handles carry no submission authority. An owned buffer's last
+//!   `Drop` enqueues `cuMemFreeAsync` on the owning stream, which is already
+//!   ordered after every admitted use. A read-only buffer imported through
+//!   [`Runtime::import_foreign`] never frees its pointer: its last handle
+//!   records a completion event and releases the producer's [`ForeignOwner`]
+//!   on a host drain after every admitted use completes (see [`ForeignAllocation`]
+//!   and [`ReadyOn`]).
 //! - Host and device never exchange data implicitly; every transfer is explicit
 //!   and ordered.
 //! - Opening the same ordinal twice yields two independent runtimes with
@@ -44,6 +48,7 @@ mod caching;
 mod compile;
 mod context;
 mod error;
+mod foreign;
 mod kernel;
 mod memory;
 mod raw;
@@ -63,6 +68,10 @@ pub use compile::{
 };
 pub use context::{device_count, device_name, max_kernel_parameter_bytes, supports_memory_pool};
 pub use error::{Error, Result};
+pub use foreign::{
+    ForeignAllocation, ForeignBorrowRecord, ForeignImportError, ForeignImportRejected,
+    ForeignOwner, ReadyOn,
+};
 pub use kernel::{Arg, BoundFunction, LaunchConfig, Pod, MAX_PARAMETER_ALIGN};
 pub use memory::{Buffer, Config, Stats, UninitBuffer};
 pub use raw::{RawResource, RawScope};

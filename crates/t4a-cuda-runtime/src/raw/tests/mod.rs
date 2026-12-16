@@ -246,3 +246,177 @@ fn a_scope_can_allocate_without_taking_the_runtime_back() {
     assert_ne!(allocated, 0);
     runtime.synchronize().unwrap();
 }
+
+struct RawTestOwner {
+    releases: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl crate::foreign::ForeignOwner for RawTestOwner {
+    fn release(self: Box<Self>) {
+        self.releases
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+struct RawTestProbe {
+    facts: crate::foreign::PointerFacts,
+}
+
+impl crate::foreign::ForeignProbe for RawTestProbe {
+    fn pointer_facts(
+        &self,
+        _domain: &Arc<Domain>,
+        _ptr: u64,
+    ) -> std::result::Result<crate::foreign::PointerFacts, crate::foreign::ForeignImportError> {
+        Ok(self.facts.clone())
+    }
+
+    fn wait_stream(
+        &self,
+        _domain: &Arc<Domain>,
+        _stream: u64,
+    ) -> std::result::Result<(), crate::foreign::ForeignImportError> {
+        Ok(())
+    }
+
+    fn wait_event(
+        &self,
+        _domain: &Arc<Domain>,
+        _event: u64,
+    ) -> std::result::Result<(), crate::foreign::ForeignImportError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn dynamically_registered_foreign_buffer_is_retained_through_closure_exit() {
+    let allocator = Arc::new(BumpAllocator::new(0x5000));
+    let domain = Domain::stub_for_test(allocator);
+    let releases = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let probe = RawTestProbe {
+        facts: crate::foreign::PointerFacts {
+            memory_type: 2,
+            device_ordinal: 0,
+            context: Some(0),
+            base: 0x8000,
+            range_bytes: 0x100,
+            mempool: None,
+            pool_access: None,
+        },
+    };
+    // SAFETY: stub domain issues no CUDA calls; the probe supplies all facts.
+    let (buffer, allocation) = unsafe {
+        crate::foreign::import_foreign_with(
+            &domain,
+            0x8000,
+            64,
+            16,
+            crate::foreign::ReadyOn::synchronized(),
+            RawTestOwner {
+                releases: Arc::clone(&releases),
+            },
+            &probe,
+        )
+    }
+    .expect("import");
+    // SAFETY: stub domain issues no CUDA calls; the closure only registers the
+    // imported buffer, drops its handle and models enqueuing a read on the
+    // scope stream after the drop.
+    let ptr = unsafe {
+        with_raw(&domain, Vec::new(), |raw| {
+            let ptr = raw.register(&buffer).unwrap();
+            assert_eq!(ptr, 0x8000);
+            drop(buffer);
+            // The retained handle keeps the allocation alive, so dropping the
+            // caller's last handle did not record a retirement event before the
+            // read that would be enqueued after it.
+            assert_eq!(domain.stub_foreign_state().lock().unwrap().next_event, 0);
+            assert_eq!(allocation.outstanding(), 1);
+            assert!(!allocation.released());
+            ptr
+        })
+        .unwrap()
+    };
+    assert_eq!(ptr, 0x8000);
+    // Leaving the closure released the retained handle and recorded the
+    // retirement event (token 1; the stub stores the next token) after the
+    // scope's stream work.
+    assert_eq!(domain.stub_foreign_state().lock().unwrap().next_event, 2);
+    assert_eq!(allocation.outstanding(), 1);
+    domain.drain_foreign().unwrap();
+    assert_eq!(
+        releases.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "owner must not release before the read event completes"
+    );
+    assert!(!allocation.released());
+    domain
+        .stub_foreign_state()
+        .lock()
+        .unwrap()
+        .completed
+        .insert(1);
+    domain.drain_foreign().unwrap();
+    assert_eq!(releases.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(allocation.released());
+    assert_eq!(allocation.outstanding(), 0);
+}
+
+#[test]
+fn dynamically_registered_foreign_buffer_is_retained_through_closure_unwind() {
+    let allocator = Arc::new(BumpAllocator::new(0x5000));
+    let domain = Domain::stub_for_test(allocator);
+    let releases = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let probe = RawTestProbe {
+        facts: crate::foreign::PointerFacts {
+            memory_type: 2,
+            device_ordinal: 0,
+            context: Some(0),
+            base: 0x8000,
+            range_bytes: 0x100,
+            mempool: None,
+            pool_access: None,
+        },
+    };
+    // SAFETY: stub domain issues no CUDA calls; the probe supplies all facts.
+    let (buffer, allocation) = unsafe {
+        crate::foreign::import_foreign_with(
+            &domain,
+            0x8000,
+            64,
+            16,
+            crate::foreign::ReadyOn::synchronized(),
+            RawTestOwner {
+                releases: Arc::clone(&releases),
+            },
+            &probe,
+        )
+    }
+    .expect("import");
+    // SAFETY: stub domain issues no CUDA calls; the closure only registers the
+    // imported buffer, drops its handle and then unwinds.
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        with_raw(&domain, Vec::new(), |raw| {
+            let ptr = raw.register(&buffer).unwrap();
+            assert_eq!(ptr, 0x8000);
+            drop(buffer);
+            // The retained handle must keep the allocation alive until unwind
+            // leaves the scope, so no retirement event is recorded yet.
+            assert_eq!(domain.stub_foreign_state().lock().unwrap().next_event, 0);
+            assert_eq!(allocation.outstanding(), 1);
+            assert!(!allocation.released());
+            panic!("closure unwind");
+        })
+    }));
+    assert!(outcome.is_err());
+    // Unwind drops the panic guard (poisoning and sealing the scope) before the
+    // retained handles, so the import is quarantined rather than released early.
+    assert_eq!(domain.stub_foreign_state().lock().unwrap().next_event, 0);
+    assert_eq!(allocation.outstanding(), 1);
+    assert!(!allocation.released());
+    assert!(domain.broken().is_some());
+    drop(domain);
+    assert_eq!(releases.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(allocation.outstanding(), 1);
+    assert!(!allocation.released());
+}
