@@ -310,9 +310,12 @@ unsafe fn Runtime::import_foreign(
 ```
 
 `ReadyOn` is opaque: `ReadyOn::synchronized()` is the caller-completed assertion, and the `unsafe`
-`from_raw_stream` / `from_raw_event` constructors arrange a stream-ordered wait (stream/event context
-is checked against the runtime primary context; stream `0` denotes the legacy default stream of the
-runtime context). Validation runs before any `ReadyOn` wait or `Buffer` construction. In order:
+`from_raw_stream` / `from_raw_event` constructors arrange a stream-ordered wait. A stream handle's
+context is checked with `cuStreamGetCtx` against the runtime primary context (stream `0` denotes the
+legacy default stream of the runtime context). CUDA has no event-context query, so event readiness
+relies on the `unsafe from_raw_event` caller contract that the event is usable in that primary
+context, and driver rejection of the wait is reported as `ContextMismatch`. Validation runs before
+any `ReadyOn` wait or `Buffer` construction. In order:
 runtime open/healthy; alignment is non-zero power of two; empty spans (`bytes == 0`) skip driver
 pointer queries and readiness and still retire the owner; non-empty pointers must be non-null and
 registered; memory type must be device; `DEVICE_ORDINAL` must match; `CONTEXT` must match the

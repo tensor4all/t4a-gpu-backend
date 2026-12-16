@@ -802,6 +802,111 @@ fn shutdown_releases_pending_owner_once_completion_is_proven() {
 }
 
 #[test]
+fn concurrent_drains_release_only_completed_entries() {
+    let domain = stub_domain();
+    let empty_counters = Arc::new(Counters::default());
+    let busy_counters = Arc::new(Counters::default());
+    let probe = MockProbe::new(valid_facts(0xb000, 0x100));
+    let (empty, _) = import_with(
+        &domain,
+        &probe,
+        0,
+        0,
+        16,
+        ReadyOn::synchronized(),
+        TestOwner::new(1, &empty_counters),
+    )
+    .unwrap();
+    let (busy, busy_alloc) = import_with(
+        &domain,
+        &probe,
+        0xb000,
+        64,
+        16,
+        ReadyOn::synchronized(),
+        TestOwner::new(2, &busy_counters),
+    )
+    .unwrap();
+    drop(empty);
+    drop(busy);
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let domain = Arc::clone(&domain);
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            domain.drain_foreign()
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap().unwrap();
+    }
+    assert_eq!(empty_counters.releases.load(Ordering::SeqCst), 1);
+    assert_eq!(busy_counters.releases.load(Ordering::SeqCst), 0);
+    assert!(!busy_alloc.released());
+    assert_eq!(busy_alloc.outstanding(), 1);
+    complete_foreign_events(&domain);
+    domain.drain_foreign().unwrap();
+    assert_eq!(busy_counters.releases.load(Ordering::SeqCst), 1);
+    assert!(busy_alloc.released());
+}
+
+#[test]
+fn foreign_pending_records_are_bounded_by_the_configured_limit() {
+    let domain = stub_domain();
+    let probe = MockProbe::new(valid_facts(0xc000, 0x100));
+    let limit = domain.foreign_capacity_limit();
+    let counters = Arc::new(Counters::default());
+    let mut buffers = Vec::with_capacity(limit);
+    for _ in 0..limit {
+        let (buffer, _) = import_with(
+            &domain,
+            &probe,
+            0,
+            0,
+            16,
+            ReadyOn::synchronized(),
+            TestOwner::new(1, &counters),
+        )
+        .unwrap();
+        buffers.push(buffer);
+    }
+    let rejected = import_with(
+        &domain,
+        &probe,
+        0,
+        0,
+        16,
+        ReadyOn::synchronized(),
+        TestOwner::new(2, &counters),
+    )
+    .expect_err("pending foreign record limit");
+    assert!(matches!(
+        rejected.error,
+        ForeignImportError::Backpressure { limit: got } if got == limit
+    ));
+    assert_eq!(counters.releases.load(Ordering::SeqCst), 0);
+    drop(rejected);
+    drop(buffers);
+    domain.drain_foreign().unwrap();
+    assert_eq!(counters.releases.load(Ordering::SeqCst), limit);
+    let (buffer, _) = import_with(
+        &domain,
+        &probe,
+        0,
+        0,
+        16,
+        ReadyOn::synchronized(),
+        TestOwner::new(3, &counters),
+    )
+    .expect("capacity is released after drain");
+    drop(buffer);
+    domain.drain_foreign().unwrap();
+    assert_eq!(counters.releases.load(Ordering::SeqCst), limit + 1);
+}
+
+#[test]
 fn last_drop_from_another_thread_retires_on_host_drain() {
     let domain = stub_domain();
     let counters = Arc::new(Counters::default());

@@ -85,6 +85,12 @@ pub enum ForeignImportError {
         /// The requested alignment.
         align: usize,
     },
+    /// The runtime has reached its configured pending foreign-record limit.
+    #[error("foreign retirement record limit {limit} is full")]
+    Backpressure {
+        /// Configured maximum pending foreign records.
+        limit: usize,
+    },
     /// The runtime has already been closed.
     #[error("the runtime has been closed")]
     Closed,
@@ -159,6 +165,11 @@ impl ReadyOn {
     }
 
     /// Make the runtime stream wait on this foreign event (`cuStreamWaitEvent`).
+    ///
+    /// CUDA exposes no event-context query, so unlike `from_raw_stream` the
+    /// caller's `unsafe` contract is the check that the event is usable in the
+    /// importing runtime's primary context; a driver rejection of the wait is
+    /// reported as [`ForeignImportError::ContextMismatch`].
     ///
     /// # Safety
     ///
@@ -681,6 +692,14 @@ where
                 return Err(ForeignImportRejected { error, owner });
             }
         };
+        if !domain.foreign_capacity_available() {
+            return Err(ForeignImportRejected {
+                error: ForeignImportError::Backpressure {
+                    limit: domain.foreign_capacity_limit(),
+                },
+                owner,
+            });
+        }
         match ready.kind {
             ReadyKind::Synchronized => {}
             ReadyKind::Stream(stream) => {
@@ -696,6 +715,14 @@ where
         }
         (validated.base, validated.range_bytes)
     };
+    if !domain.foreign_capacity_available() {
+        return Err(ForeignImportRejected {
+            error: ForeignImportError::Backpressure {
+                limit: domain.foreign_capacity_limit(),
+            },
+            owner,
+        });
+    }
     if let Some(detail) = domain.broken() {
         return Err(ForeignImportRejected {
             error: ForeignImportError::Broken { detail },
@@ -718,8 +745,10 @@ impl Buffer {
         self.is_foreign()
     }
 
-    /// Whether this is the only runtime handle to the allocation backing this
-    /// buffer. Narrowing authority only: a shared buffer is never writable.
+    /// Whether this is the only holder of the allocation's internal record.
+    /// This narrows runtime-internal sharing only (external `Arc<Buffer>`
+    /// wrappers do not clone the record); a foreign buffer remains read-only
+    /// regardless.
     pub fn is_unique(&self) -> bool {
         self.alloc().is_unique()
     }

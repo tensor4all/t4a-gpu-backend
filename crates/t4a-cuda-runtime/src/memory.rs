@@ -165,6 +165,8 @@ struct DomainState {
     quarantined_foreign: Vec<Arc<AllocInner>>,
     /// Foreign allocations waiting for their stream completion event.
     foreign_retirements: VecDeque<ForeignRetirement>,
+    /// Reserved slots for live imports plus pending foreign retirements.
+    foreign_pending: usize,
     /// Allocation-wide borrow records keyed by `(device, base)`.
     foreign_allocations: HashMap<(usize, u64), Weak<ForeignBorrowRecord>>,
     broken: Option<String>,
@@ -198,6 +200,8 @@ pub(crate) struct Domain {
     /// The device-allocator hook that replaces the pool.
     allocator: Option<Arc<dyn DeviceAllocator>>,
     retirement: Option<Retirement>,
+    max_pending_records: usize,
+    foreign_drain: Mutex<()>,
     state: Mutex<DomainState>,
     #[cfg(test)]
     stub: bool,
@@ -270,6 +274,8 @@ impl Domain {
         Arc::new(Self {
             id: NEXT_DOMAIN_ID.fetch_add(1, Ordering::Relaxed),
             retirement: Some(Retirement::new(config.limits())),
+            max_pending_records: config.max_pending_records,
+            foreign_drain: Mutex::new(()),
             holder,
             stream,
             pool,
@@ -282,6 +288,7 @@ impl Domain {
                 quarantined_pool: Vec::new(),
                 quarantined_foreign: Vec::new(),
                 foreign_retirements: VecDeque::new(),
+                foreign_pending: 0,
                 foreign_allocations: HashMap::new(),
                 broken: None,
             }),
@@ -297,6 +304,8 @@ impl Domain {
         Arc::new(Self {
             id: NEXT_DOMAIN_ID.fetch_add(1, Ordering::Relaxed),
             retirement: Some(Retirement::new(Config::default().limits())),
+            max_pending_records: Config::default().max_pending_records,
+            foreign_drain: Mutex::new(()),
             holder: ContextHolder::stub_for_test(),
             stream: ptr::null_mut(),
             pool: ptr::null_mut(),
@@ -309,6 +318,7 @@ impl Domain {
                 quarantined_pool: Vec::new(),
                 quarantined_foreign: Vec::new(),
                 foreign_retirements: VecDeque::new(),
+                foreign_pending: 0,
                 foreign_allocations: HashMap::new(),
                 broken: None,
             }),
@@ -386,6 +396,15 @@ impl Domain {
         }
     }
 
+    pub(crate) fn foreign_capacity_available(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.foreign_pending < self.max_pending_records
+    }
+
+    pub(crate) fn foreign_capacity_limit(&self) -> usize {
+        self.max_pending_records
+    }
+
     pub(crate) fn accept_foreign(
         self: &Arc<Self>,
         ptr: u64,
@@ -415,6 +434,7 @@ impl Domain {
                 }
             };
             record.acquire();
+            state.foreign_pending += 1;
             state.foreign_live += 1;
             state.foreign_live_bytes += bytes;
             record
@@ -562,6 +582,21 @@ impl Domain {
     fn finish_foreign_inner(&self, inner: Arc<AllocInner>) {
         if let Some(allocation) = inner.foreign_allocation() {
             allocation.finish();
+            let record = allocation.borrow_record();
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.foreign_pending = state.foreign_pending.saturating_sub(1);
+            if allocation.outstanding() == 0 && inner.bytes() > 0 {
+                let key = (self.ordinal(), record.base());
+                let matches = state
+                    .foreign_allocations
+                    .get(&key)
+                    .and_then(Weak::upgrade)
+                    .map(|entry| Arc::ptr_eq(&entry, record))
+                    .unwrap_or(false);
+                if matches {
+                    state.foreign_allocations.remove(&key);
+                }
+            }
         }
         drop(inner);
     }
@@ -587,65 +622,77 @@ impl Domain {
             return Ok(());
         }
         let _scope = self.scope()?;
-        loop {
-            if let Some(detail) = self.broken() {
-                self.quarantine_pending_foreign();
-                return Err(Error::Broken { detail });
-            }
-            let front_event = {
-                let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                match state.foreign_retirements.front() {
-                    Some(entry) => Some(entry.event),
-                    None => return Ok(()),
+        let (finished, error) = {
+            let _drain = self.foreign_drain.lock().unwrap_or_else(|p| p.into_inner());
+            let mut finished = Vec::new();
+            let mut error = None;
+            loop {
+                if let Some(detail) = self.broken() {
+                    self.quarantine_pending_foreign();
+                    error = Some(Error::Broken { detail });
+                    break;
                 }
-            };
-            let event = match front_event {
-                Some(Some(event)) => event,
-                Some(None) => {
-                    let entry = {
-                        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                        state.foreign_retirements.pop_front()
-                    };
-                    if let Some(entry) = entry {
-                        self.finish_foreign_inner(entry.inner);
+                let front_event = {
+                    let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    state.foreign_retirements.front().map(|entry| entry.event)
+                };
+                let event = match front_event {
+                    Some(Some(event)) => event,
+                    Some(None) => {
+                        let entry = {
+                            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                            state.foreign_retirements.pop_front()
+                        };
+                        if let Some(entry) = entry {
+                            finished.push(entry.inner);
+                        }
+                        continue;
                     }
+                    None => break,
+                };
+                let ready = match self.query_foreign_event(event) {
+                    Ok(ready) => ready,
+                    Err(detail) => {
+                        let entry = {
+                            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                            state.foreign_retirements.pop_front()
+                        };
+                        if let Some(entry) = entry {
+                            self.destroy_foreign_event(entry.event);
+                            self.quarantined_foreign_inner(entry.inner);
+                        }
+                        self.mark_broken(detail.clone());
+                        error = Some(Error::Async { detail });
+                        break;
+                    }
+                };
+                if !ready {
+                    break;
+                }
+                let entry = {
+                    let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    let matches = state.foreign_retirements.front().map(|entry| entry.event)
+                        == Some(Some(event));
+                    if matches {
+                        state.foreign_retirements.pop_front()
+                    } else {
+                        None
+                    }
+                };
+                let Some(entry) = entry else {
                     continue;
-                }
-                None => return Ok(()),
-            };
-            let ready = match self.query_foreign_event(event) {
-                Ok(ready) => ready,
-                Err(detail) => {
-                    let entry = {
-                        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                        state.foreign_retirements.pop_front()
-                    };
-                    if let Some(entry) = entry {
-                        self.destroy_foreign_event(entry.event);
-                        self.quarantined_foreign_inner(entry.inner);
-                    }
-                    self.mark_broken(detail.clone());
-                    return Err(Error::Async { detail });
-                }
-            };
-            if !ready {
-                return Ok(());
+                };
+                self.destroy_foreign_event(entry.event);
+                finished.push(entry.inner);
             }
-            let entry = {
-                let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                let matches =
-                    state.foreign_retirements.front().map(|entry| entry.event) == Some(Some(event));
-                if matches {
-                    state.foreign_retirements.pop_front()
-                } else {
-                    None
-                }
-            };
-            let Some(entry) = entry else {
-                continue;
-            };
-            self.destroy_foreign_event(entry.event);
-            self.finish_foreign_inner(entry.inner);
+            (finished, error)
+        };
+        for inner in finished {
+            self.finish_foreign_inner(inner);
+        }
+        match error {
+            Some(error) => Err(error),
+            None => Ok(()),
         }
     }
 
