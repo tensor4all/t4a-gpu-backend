@@ -828,9 +828,7 @@ fn fallback_trace_line_reports_the_pool_free_blocks_of_an_eight_gib_miss() {
         alloc_size: 8 * GIB,
         block: None,
     };
-    let line = state
-        .fallback_trace_line(8 * GIB, &params, "initial")
-        .expect("an 8 GiB miss is traced");
+    let line = state.fallback_trace_line(8 * GIB, &params, "initial");
     assert!(
         line.starts_with(
             "[t4a-caching-trace] alloc_block req=8589934592 rounded=8589934592 stream=1 pool=large attempt=initial nfree=1 free=[(stream=2,size="
@@ -840,8 +838,6 @@ fn fallback_trace_line_reports_the_pool_free_blocks_of_an_eight_gib_miss() {
     assert!(line.contains(",off=0,seg_base=0x"), "{line}");
     assert!(line.contains(",seg_size="), "{line}");
     assert!(line.ends_with(",expandable=yes)]"), "{line}");
-    // Below the 8 GiB threshold nothing is printed.
-    assert!(state
-        .fallback_trace_line(8 * GIB - 1, &params, "initial")
-        .is_none());
+    // Only requests of 8 GiB and up are traced.
+    assert_eq!(TRACE_MIN_REQUEST_BYTES, 8 * GIB);
 }
