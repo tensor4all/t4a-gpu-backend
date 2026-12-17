@@ -811,3 +811,33 @@ fn fixed_trace_n30m14_step158_to_159_reproduces_growth_and_ws_first_avoids_it() 
         &torch_expandable
     ));
 }
+
+#[test]
+fn fallback_trace_line_reports_the_pool_free_blocks_of_an_eight_gib_miss() {
+    const GIB: usize = 1 << 30;
+    let (a, _) = allocator(64 * GIB, 64 * GIB);
+    // Cache an 8 GiB block on stream 2. `get_free_block` only considers the request's stream, so
+    // a stream-1 request misses and falls back to `alloc_block` even though the pool has a block.
+    let cached = a.malloc(8 * GIB, 2).unwrap();
+    a.free_ptr(cached).unwrap();
+    let state = a.lock();
+    let params = AllocParams {
+        stream: 1,
+        size: 8 * GIB,
+        pool: LARGE,
+        alloc_size: 8 * GIB,
+        block: None,
+    };
+    let line = state.fallback_trace_line(8 * GIB, &params, "initial");
+    assert!(
+        line.starts_with(
+            "[t4a-caching-trace] alloc_block req=8589934592 rounded=8589934592 stream=1 pool=large attempt=initial nfree=1 free=[(stream=2,size="
+        ),
+        "{line}"
+    );
+    assert!(line.contains(",off=0,seg_base=0x"), "{line}");
+    assert!(line.contains(",seg_size="), "{line}");
+    assert!(line.ends_with(",expandable=yes)]"), "{line}");
+    // Only requests of 8 GiB and up are traced.
+    assert_eq!(TRACE_MIN_REQUEST_BYTES, 8 * GIB);
+}
