@@ -50,9 +50,11 @@ const MAX_SPLIT_SIZE: usize = usize::MAX;
 /// `AcceleratorAllocatorConfig::max_non_split_rounding_size_` default: 20 MiB. Only read when a
 /// request is at least `MAX_SPLIT_SIZE`, which the default never is.
 const MAX_NON_SPLIT_ROUNDING_SIZE: usize = 20_971_520;
-/// Requests at least this large get a `T4A_CACHING_TRACE=1` record when they miss
-/// `get_free_block` and fall back to `alloc_block`.
-const TRACE_MIN_REQUEST_BYTES: usize = 8 * 1024 * 1024 * 1024;
+/// Free blocks at least this large are kept when a `T4A_CACHING_TRACE=1` dump truncates
+/// an oversized free list.
+const TRACE_MIN_BLOCK_BYTES: usize = 8 * 1024 * 1024 * 1024;
+/// Free lists longer than this are filtered to blocks of at least `TRACE_MIN_BLOCK_BYTES`.
+const TRACE_FREE_LIST_MAX: usize = 64;
 
 /// `registration_counter_global` (process-wide, starts at -1).
 static REGISTRATION_COUNTER_GLOBAL: AtomicI64 = AtomicI64::new(-1);
@@ -839,51 +841,63 @@ impl State {
         true
     }
 
-    /// Print one stderr line for a >= 8 GiB request that missed `get_free_block` and is
-    /// falling back to `alloc_block`.
+    /// Print the `T4A_CACHING_TRACE=1` dump when `get_free_block` failed and the allocator is
+    /// about to call `alloc_block`.
     fn trace_alloc_block_fallback(&self, orig_size: usize, p: &AllocParams, attempt: &str) {
-        if orig_size < TRACE_MIN_REQUEST_BYTES
-            || std::env::var("T4A_CACHING_TRACE").ok().as_deref() != Some("1")
-        {
+        if std::env::var("T4A_CACHING_TRACE").ok().as_deref() != Some("1") {
             return;
         }
-        eprintln!("{}", self.fallback_trace_line(orig_size, p, attempt));
+        for line in self.fallback_trace_lines(orig_size, p, attempt) {
+            eprintln!("{line}");
+        }
     }
 
-    /// The single line `trace_alloc_block_fallback` prints.
+    /// The lines `trace_alloc_block_fallback` prints: one request line, then one line per free
+    /// block ordered by size descending.
     ///
     /// The free blocks are listed for the whole pool, not only for the request's stream: a
-    /// fallback with free blocks in the pool usually means they belong to another stream.
-    fn fallback_trace_line(&self, orig_size: usize, p: &AllocParams, attempt: &str) -> String {
+    /// fallback with free blocks in the pool usually means they belong to another stream. An
+    /// oversized free list is filtered to blocks of at least 8 GiB.
+    fn fallback_trace_lines(
+        &self,
+        orig_size: usize,
+        p: &AllocParams,
+        attempt: &str,
+    ) -> Vec<String> {
         let pool = &self.pools[p.pool];
         let mut free: Vec<_> = pool.blocks.values().map(|&id| self.b(id)).collect();
-        free.sort_unstable_by_key(|b| (b.stream, std::cmp::Reverse(b.size), b.ptr));
+        let nfree = free.len();
+        let filtered = nfree > TRACE_FREE_LIST_MAX;
+        if filtered {
+            free.retain(|b| b.size >= TRACE_MIN_BLOCK_BYTES);
+        }
+        free.sort_unstable_by_key(|b| (std::cmp::Reverse(b.size), b.ptr));
         let pool_name = if p.pool == LARGE { "large" } else { "small" };
-        // Every block in a pool belongs to a live expandable segment.
-        let list: Vec<String> = free
-            .iter()
-            .map(|block| {
-                let segment = &self.segments[&block.segment];
-                format!(
-                    "(stream={},size={},off={},seg_base={:#x},seg_size={},expandable=yes)",
-                    block.stream,
-                    block.size,
-                    block.ptr - segment.ptr,
-                    segment.ptr,
-                    segment.size()
-                )
-            })
-            .collect();
-        format!(
-            "[t4a-caching-trace] alloc_block req={} rounded={} stream={} pool={} attempt={} nfree={} free=[{}]",
+        let mut lines = Vec::with_capacity(free.len() + 1);
+        lines.push(format!(
+            "[t4a-caching-trace] alloc_block req={} rounded={} stream={} pool={} attempt={} nfree={} shown={} filtered={}",
             orig_size,
             p.size,
             p.stream,
             pool_name,
             attempt,
-            list.len(),
-            list.join(", ")
-        )
+            nfree,
+            free.len(),
+            filtered
+        ));
+        for block in free {
+            // Every block in a pool belongs to a live expandable segment.
+            let segment = &self.segments[&block.segment];
+            lines.push(format!(
+                "[t4a-caching-trace] free stream={} size={} off={} seg_base={:#x} seg_size={} expandable=true",
+                block.stream,
+                block.size,
+                block.ptr - segment.ptr,
+                segment.ptr,
+                segment.size()
+            ));
+        }
+        lines
     }
 
     /// `alloc_block` with expandable segments active.

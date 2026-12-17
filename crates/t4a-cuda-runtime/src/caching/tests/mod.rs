@@ -813,31 +813,73 @@ fn fixed_trace_n30m14_step158_to_159_reproduces_growth_and_ws_first_avoids_it() 
 }
 
 #[test]
-fn fallback_trace_line_reports_the_pool_free_blocks_of_an_eight_gib_miss() {
+fn fallback_trace_lines_report_the_pool_free_blocks_largest_first() {
     const GIB: usize = 1 << 30;
     let (a, _) = allocator(64 * GIB, 64 * GIB);
-    // Cache an 8 GiB block on stream 2. `get_free_block` only considers the request's stream, so
-    // a stream-1 request misses and falls back to `alloc_block` even though the pool has a block.
-    let cached = a.malloc(8 * GIB, 2).unwrap();
-    a.free_ptr(cached).unwrap();
+    // Cache a 4 GiB block on stream 2 and an 8 GiB block on stream 3. `get_free_block` only
+    // considers the request's stream, so a stream-1 request misses and falls back to `alloc_block`
+    // even though the pool has blocks.
+    let cached4 = a.malloc(4 * GIB, 2).unwrap();
+    a.free_ptr(cached4).unwrap();
+    let cached8 = a.malloc(8 * GIB, 3).unwrap();
+    a.free_ptr(cached8).unwrap();
     let state = a.lock();
     let params = AllocParams {
         stream: 1,
-        size: 8 * GIB,
+        size: 4 * GIB,
         pool: LARGE,
-        alloc_size: 8 * GIB,
+        alloc_size: 4 * GIB,
         block: None,
     };
-    let line = state.fallback_trace_line(8 * GIB, &params, "initial");
-    assert!(
-        line.starts_with(
-            "[t4a-caching-trace] alloc_block req=8589934592 rounded=8589934592 stream=1 pool=large attempt=initial nfree=1 free=[(stream=2,size="
-        ),
-        "{line}"
+    let lines = state.fallback_trace_lines(4 * GIB, &params, "initial");
+    assert_eq!(
+        lines[0],
+        "[t4a-caching-trace] alloc_block req=4294967296 rounded=4294967296 stream=1 pool=large attempt=initial nfree=2 shown=2 filtered=false"
     );
-    assert!(line.contains(",off=0,seg_base=0x"), "{line}");
-    assert!(line.contains(",seg_size="), "{line}");
-    assert!(line.ends_with(",expandable=yes)]"), "{line}");
-    // Only requests of 8 GiB and up are traced.
-    assert_eq!(TRACE_MIN_REQUEST_BYTES, 8 * GIB);
+    assert_eq!(lines.len(), 3);
+    assert!(
+        lines[1].starts_with("[t4a-caching-trace] free stream=3 size="),
+        "{}",
+        lines[1]
+    );
+    assert!(lines[1].contains(" off=0 seg_base=0x"), "{}", lines[1]);
+    assert!(lines[1].contains(" seg_size="), "{}", lines[1]);
+    assert!(lines[1].ends_with(" expandable=true"), "{}", lines[1]);
+    assert!(
+        lines[2].starts_with("[t4a-caching-trace] free stream=2 size="),
+        "{}",
+        lines[2]
+    );
+    let size = |line: &str| -> usize {
+        let start = line.split(" size=").nth(1).unwrap();
+        start.split(' ').next().unwrap().parse().unwrap()
+    };
+    assert!(size(&lines[1]) > size(&lines[2]));
+    assert_eq!(TRACE_MIN_BLOCK_BYTES, 8 * GIB);
+}
+
+#[test]
+fn fallback_trace_lines_filter_an_oversized_free_list_to_eight_gib_blocks() {
+    const GIB: usize = 1 << 30;
+    let (a, _) = allocator(64 * GIB, 64 * GIB);
+    // 65 non-adjacent free 2 MiB blocks exceed TRACE_FREE_LIST_MAX without touching 8 GiB.
+    let live: Vec<_> = (0..130).map(|_| a.malloc(2 * MIB, 2).unwrap()).collect();
+    for ptr in live.iter().step_by(2) {
+        a.free_ptr(*ptr).unwrap();
+    }
+    let state = a.lock();
+    let params = AllocParams {
+        stream: 1,
+        size: 4 * MIB,
+        pool: LARGE,
+        alloc_size: 4 * MIB,
+        block: None,
+    };
+    let lines = state.fallback_trace_lines(4 * MIB, &params, "initial");
+    assert_eq!(lines.len(), 1);
+    assert!(
+        lines[0].ends_with(" nfree=65 shown=0 filtered=true"),
+        "{}",
+        lines[0]
+    );
 }
