@@ -719,6 +719,32 @@ impl State {
 
         // Can't reuse an existing block; try to get a new one.
         if !block_found {
+            if orig_size as u64 >= 8 * 1024_u64.pow(3)
+                && std::env::var_os("T4A_CACHING_TRACE").is_some_and(|value| !value.is_empty())
+            {
+                let mut free: Vec<_> = self.pools[pool]
+                    .blocks
+                    .values()
+                    .map(|&id| self.b(id))
+                    .collect();
+                free.sort_unstable_by_key(|b| std::cmp::Reverse(b.size));
+                let pool_name = if pool == LARGE { "large" } else { "small" };
+                eprintln!(
+                    "trace: req size={orig_size} stream={stream} pool={pool_name} nfree={}",
+                    free.len()
+                );
+                // All blocks in these pools belong to expandable segments.
+                for block in free {
+                    let segment = &self.segments[&block.segment];
+                    eprintln!(
+                        "  free size={} off={} seg_base={} seg_size={} expandable=true",
+                        block.size,
+                        block.ptr - segment.ptr,
+                        segment.ptr,
+                        segment.size()
+                    );
+                }
+            }
             block_found = self.alloc_block(&mut params, false)?;
             if !block_found {
                 // Free enough available cached blocks to satisfy alloc and retry.
