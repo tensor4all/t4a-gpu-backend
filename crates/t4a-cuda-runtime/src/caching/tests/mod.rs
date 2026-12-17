@@ -731,18 +731,9 @@ fn fixed_trace_n30m14_step158_to_159_reproduces_growth_and_ws_first_avoids_it() 
     //      - Two 8 GiB contractions (steps 118, 121), an intermediate 8 GiB contraction, a
     //        contraction+transpose step (step 142), and the subsequent 8 GiB contraction (step 159).
     //
-    //    Acceptance condition (replaces "step 159 is flat"):
-    //      Across the whole n30m14 allocation sequence, reserved bytes at every step stay
-    //      comparable to what torch's expandable-segment allocator reserves (within 1.05x of
-    //      torch at each step) and within the fixed peak baseline.
-    //    Fixed baselines (unchanged, tenferro-rs#3030):
-    //      - peak <= 29,184 MiB (28.5 GiB)
-    //      - steady <= 0.92 s
-    //      - within 1.05x of torch
-    //      - fidelity match
-    //    Failing reference (NOT a passing baseline):
-    //      - WORKSPACE_MIN: 27,055 MiB at 1.6 s (tenferro-rs#3030 job 11412; fails steady <= 0.92 s
-    //        and within 1.05x of torch).
+    //    This is a mock placement regression: the torch-style trace below is
+    //    constructed with our allocator, not measured with PyTorch. The actual
+    //    whole-sequence acceptance gate is in tests/n30m14/run.py.
     const PEAK_BASELINE_BYTES: u64 = 29_184 * MIB as u64;
 
     let run_contraction_trace = |workspace_first: bool, large_ws_bytes: usize| -> Vec<u64> {
