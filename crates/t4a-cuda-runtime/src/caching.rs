@@ -839,11 +839,27 @@ impl State {
     /// Print one stderr line for a >= 8 GiB request that missed `get_free_block` and is
     /// falling back to `alloc_block`.
     fn trace_alloc_block_fallback(&self, orig_size: usize, p: &AllocParams, attempt: &str) {
-        const TRACE_MIN_REQUEST_BYTES: usize = 8 * 1024 * 1024 * 1024;
-        if orig_size < TRACE_MIN_REQUEST_BYTES
-            || std::env::var("T4A_CACHING_TRACE").ok().as_deref() != Some("1")
-        {
+        if std::env::var("T4A_CACHING_TRACE").ok().as_deref() != Some("1") {
             return;
+        }
+        if let Some(line) = self.fallback_trace_line(orig_size, p, attempt) {
+            eprintln!("{line}");
+        }
+    }
+
+    /// The single line `trace_alloc_block_fallback` prints, or `None` below the trace threshold.
+    ///
+    /// The free blocks are listed for the whole pool, not only for the request's stream: a
+    /// fallback with free blocks in the pool usually means they belong to another stream.
+    fn fallback_trace_line(
+        &self,
+        orig_size: usize,
+        p: &AllocParams,
+        attempt: &str,
+    ) -> Option<String> {
+        const TRACE_MIN_REQUEST_BYTES: usize = 8 * 1024 * 1024 * 1024;
+        if orig_size < TRACE_MIN_REQUEST_BYTES {
+            return None;
         }
         let pool = &self.pools[p.pool];
         let mut free: Vec<_> = pool.blocks.values().map(|&id| self.b(id)).collect();
@@ -853,19 +869,20 @@ impl State {
             .iter()
             .map(|block| match self.segments.get(&block.segment) {
                 Some(segment) => format!(
-                    "(size={},off={},seg_base={:#x},seg_size={},expandable=yes)",
+                    "(stream={},size={},off={},seg_base={:#x},seg_size={},expandable=yes)",
+                    block.stream,
                     block.size,
                     block.ptr - segment.ptr,
                     segment.ptr,
                     segment.size()
                 ),
                 None => format!(
-                    "(size={},off=?,seg_base=?,seg_size=?,expandable=no)",
-                    block.size
+                    "(stream={},size={},off=?,seg_base=?,seg_size=?,expandable=no)",
+                    block.stream, block.size
                 ),
             })
             .collect();
-        eprintln!(
+        Some(format!(
             "[t4a-caching-trace] alloc_block req={} rounded={} stream={} pool={} attempt={} nfree={} free=[{}]",
             orig_size,
             p.size,
@@ -874,7 +891,7 @@ impl State {
             attempt,
             list.len(),
             list.join(", ")
-        );
+        ))
     }
 
     /// `alloc_block` with expandable segments active.
