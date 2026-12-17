@@ -112,6 +112,7 @@ impl RawScope<'_> {
     /// [`Error::InvalidArgument`] for a zero or non-power-of-two `alignment`,
     /// [`Error::Unsupported`] for an alignment above 64 KiB or that the allocator cannot satisfy,
     /// [`Error::OutOfMemory`], and [`Error::Broken`] after an earlier unrecoverable failure.
+    #[track_caller]
     pub fn alloc_uninit(&self, bytes: usize, alignment: usize) -> Result<UninitBuffer> {
         crate::runtime::validate_alignment(alignment)?;
         let pointer = self.domain.allocate(bytes, alignment)?;
@@ -129,6 +130,7 @@ impl RawScope<'_> {
     ///
     /// [`Error::InvalidArgument`] for a zero or non-power-of-two `alignment`, [`Error::OutOfMemory`],
     /// and [`Error::Driver`] when the zero fill cannot be queued.
+    #[track_caller]
     pub fn alloc_zeroed(&self, bytes: usize, alignment: usize) -> Result<Buffer> {
         crate::runtime::validate_alignment(alignment)?;
         let pointer = self.domain.allocate(bytes, alignment)?;

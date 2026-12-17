@@ -197,6 +197,7 @@ impl Runtime {
     /// [`Error::InvalidArgument`] for a non-power-of-two alignment,
     /// [`Error::OutOfMemory`] when the pool cannot satisfy the request, and
     /// [`Error::Broken`] after an earlier unrecoverable failure.
+    #[track_caller]
     pub fn alloc_uninit(&mut self, bytes: usize, alignment: usize) -> Result<UninitBuffer> {
         let domain = self.domain()?.clone();
         domain.drain_foreign()?;
@@ -215,6 +216,7 @@ impl Runtime {
     ///
     /// As [`Runtime::alloc_uninit`], plus [`Error::Driver`] when the zero fill
     /// cannot be enqueued.
+    #[track_caller]
     pub fn alloc_zeroed(&mut self, bytes: usize, alignment: usize) -> Result<Buffer> {
         let domain = self.domain()?.clone();
         domain.drain_foreign()?;

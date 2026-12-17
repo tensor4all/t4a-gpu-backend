@@ -721,6 +721,7 @@ impl Domain {
     }
 
     /// Allocate `bytes` from the runtime pool in stream order.
+    #[track_caller]
     pub(crate) fn allocate(&self, bytes: usize, alignment: usize) -> Result<sys::CUdeviceptr> {
         if bytes == 0 {
             return Ok(0);
@@ -756,6 +757,7 @@ impl Domain {
     }
 
     /// Enqueue the stream-ordered free for a buffer that is being dropped.
+    #[track_caller]
     pub(crate) fn release(&self, ptr: sys::CUdeviceptr, bytes: usize) {
         if ptr == 0 {
             return;
@@ -1113,6 +1115,7 @@ unsafe fn create_pool(ordinal: usize) -> Result<sys::CUmemoryPool> {
     unsafe { drv::mem_pool::create(&props) }.map_err(Error::driver("cuMemPoolCreate"))
 }
 
+#[track_caller]
 fn allocate_from_hook(
     allocator: &dyn DeviceAllocator,
     bytes: usize,

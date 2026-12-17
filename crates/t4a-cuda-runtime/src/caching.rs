@@ -345,6 +345,10 @@ struct Block {
     next: Option<BlockId>,
     event_count: usize,
     segment: SegmentId,
+    /// `#[track_caller]` location of the `malloc` that allocated this block.
+    alloc_caller: Option<&'static std::panic::Location<'static>>,
+    /// `#[track_caller]` location of the `free_ptr` that freed this block.
+    free_caller: Option<&'static std::panic::Location<'static>>,
 }
 
 impl Block {
@@ -363,6 +367,8 @@ impl Block {
             next: None,
             event_count: 0,
             segment,
+            alloc_caller: None,
+            free_caller: None,
         }
     }
 
@@ -704,7 +710,9 @@ impl State {
     }
 
     /// `DeviceCachingAllocator::malloc`.
+    #[track_caller]
     fn malloc(&mut self, orig_size: usize, stream: u64) -> Result<u64> {
+        let alloc_caller = std::panic::Location::caller();
         // prepare_for_malloc (no active captures).
         self.process_events()?;
 
@@ -724,18 +732,28 @@ impl State {
 
         // Can't reuse an existing block; try to get a new one.
         if !block_found {
-            self.trace_alloc_block_fallback(orig_size, &params, "initial");
+            self.trace_alloc_block_fallback(orig_size, &params, "initial", alloc_caller);
             block_found = self.alloc_block(&mut params, false)?;
             if !block_found {
                 // Free enough available cached blocks to satisfy alloc and retry.
                 if self.release_available_cached_blocks(&params) {
-                    self.trace_alloc_block_fallback(orig_size, &params, "after_release_available");
+                    self.trace_alloc_block_fallback(
+                        orig_size,
+                        &params,
+                        "after_release_available",
+                        alloc_caller,
+                    );
                     block_found = self.alloc_block(&mut params, false)?;
                 }
                 // Free all non-split cached blocks and retry alloc.
                 if !block_found {
                     self.release_cached_blocks()?;
-                    self.trace_alloc_block_fallback(orig_size, &params, "after_release_cached");
+                    self.trace_alloc_block_fallback(
+                        orig_size,
+                        &params,
+                        "after_release_cached",
+                        alloc_caller,
+                    );
                     block_found = self.alloc_block(&mut params, true)?;
                 }
             }
@@ -748,7 +766,7 @@ impl State {
 
         let block = params.block.expect("found");
         let split_remainder = self.should_split(block, params.size);
-        let block = self.alloc_found_block(&params, orig_size, split_remainder);
+        let block = self.alloc_found_block(&params, orig_size, split_remainder, alloc_caller);
         let ptr = self.b(block).ptr;
         self.allocated_blocks.insert(ptr, block);
         Ok(ptr)
@@ -760,6 +778,7 @@ impl State {
         params: &AllocParams,
         orig_size: usize,
         split_remainder: bool,
+        alloc_caller: &'static std::panic::Location<'static>,
     ) -> BlockId {
         let size = params.size;
         let mut block = params.block.expect("found");
@@ -781,11 +800,15 @@ impl State {
             r.prev = Some(block);
             r.ptr += size as u64;
             r.size -= size;
+            r.alloc_caller = None;
+            r.free_caller = None;
             self.insert_into_blocks(remaining);
         }
         let b = self.bm(block);
         b.allocated = true;
         b.requested_size = orig_size;
+        b.alloc_caller = Some(alloc_caller);
+        b.free_caller = None;
         let block_size = b.size as u64;
         let inserted = self.active_blocks.insert(block);
         debug_assert!(inserted);
@@ -843,12 +866,31 @@ impl State {
 
     /// Print the `T4A_CACHING_TRACE=1` dump when `get_free_block` failed and the allocator is
     /// about to call `alloc_block`.
-    fn trace_alloc_block_fallback(&self, orig_size: usize, p: &AllocParams, attempt: &str) {
+    fn trace_alloc_block_fallback(
+        &self,
+        orig_size: usize,
+        p: &AllocParams,
+        attempt: &str,
+        alloc_caller: &'static std::panic::Location<'static>,
+    ) {
         if std::env::var("T4A_CACHING_TRACE").ok().as_deref() != Some("1") {
             return;
         }
-        for line in self.fallback_trace_lines(orig_size, p, attempt) {
+        for line in self.fallback_trace_lines(orig_size, p, attempt, Some(alloc_caller)) {
             eprintln!("{line}");
+        }
+    }
+
+    /// Format a `#[track_caller]` caller tag as `file:line:column`.
+    fn caller_tag(location: Option<&'static std::panic::Location<'static>>) -> String {
+        match location {
+            Some(location) => format!(
+                "{}:{}:{}",
+                location.file(),
+                location.line(),
+                location.column()
+            ),
+            None => "unknown".to_string(),
         }
     }
 
@@ -863,6 +905,7 @@ impl State {
         orig_size: usize,
         p: &AllocParams,
         attempt: &str,
+        alloc_caller: Option<&'static std::panic::Location<'static>>,
     ) -> Vec<String> {
         let pool = &self.pools[p.pool];
         let mut free: Vec<_> = pool.blocks.values().map(|&id| self.b(id)).collect();
@@ -874,7 +917,7 @@ impl State {
         free.sort_unstable_by_key(|b| (std::cmp::Reverse(b.size), b.ptr));
         let pool_name = if p.pool == LARGE { "large" } else { "small" };
         let mut lines = Vec::with_capacity(free.len() + 1);
-        lines.push(format!(
+        let mut header = format!(
             "[t4a-caching-trace] alloc_block req={} rounded={} stream={} pool={} attempt={} nfree={} shown={} filtered={}",
             orig_size,
             p.size,
@@ -884,18 +927,30 @@ impl State {
             nfree,
             free.len(),
             filtered
-        ));
+        );
+        if orig_size >= TRACE_MIN_BLOCK_BYTES || p.size >= TRACE_MIN_BLOCK_BYTES {
+            header.push_str(&format!(" alloc_caller={}", Self::caller_tag(alloc_caller)));
+        }
+        lines.push(header);
         for block in free {
             // Every block in a pool belongs to a live expandable segment.
             let segment = &self.segments[&block.segment];
-            lines.push(format!(
+            let mut line = format!(
                 "[t4a-caching-trace] free stream={} size={} off={} seg_base={:#x} seg_size={} expandable=true",
                 block.stream,
                 block.size,
                 block.ptr - segment.ptr,
                 segment.ptr,
                 segment.size()
-            ));
+            );
+            if block.size >= TRACE_MIN_BLOCK_BYTES {
+                line.push_str(&format!(
+                    " alloc_caller={} free_caller={}",
+                    Self::caller_tag(block.alloc_caller),
+                    Self::caller_tag(block.free_caller)
+                ));
+            }
+            lines.push(line);
         }
         lines
     }
@@ -1172,10 +1227,15 @@ impl State {
     }
 
     /// `free_locked` (after `NativeCachingAllocator::free` looked the block up).
-    fn free_locked(&mut self, block: BlockId) -> Result<()> {
+    fn free_locked(
+        &mut self,
+        block: BlockId,
+        free_caller: &'static std::panic::Location<'static>,
+    ) -> Result<()> {
         let size = {
             let b = self.bm(block);
             b.allocated = false;
+            b.free_caller = Some(free_caller);
             b.size as u64
         };
         self.stats.allocated_bytes -= size;
@@ -1415,6 +1475,7 @@ impl CachingAllocator {
     ///
     /// [`Error::OutOfMemory`] after the cache was released and the retry failed, and
     /// [`Error::Driver`] for any other driver failure.
+    #[track_caller]
     pub fn malloc(&self, bytes: usize, stream: u64) -> Result<u64> {
         let _scope = self.scope()?;
         self.lock().malloc(bytes, stream)
@@ -1429,13 +1490,15 @@ impl CachingAllocator {
     ///
     /// [`Error::InvalidArgument`] for a pointer this allocator did not hand out, and
     /// [`Error::Driver`] when an event cannot be recorded; the block then stays out of the cache.
+    #[track_caller]
     pub fn free_ptr(&self, ptr: u64) -> Result<()> {
+        let free_caller = std::panic::Location::caller();
         let _scope = self.scope()?;
         let mut state = self.lock();
         let Some(block) = state.allocated_blocks.remove(&ptr) else {
             return Err(Error::invalid("invalid device pointer"));
         };
-        state.free_locked(block)
+        state.free_locked(block, free_caller)
     }
 
     /// Mark the block at `ptr` as used by work on `stream` (`recordStream`).
@@ -1476,6 +1539,7 @@ impl CachingAllocator {
 // alignments are refused. A block is handed to `stream` only when it belongs to that stream and
 // every recorded use on another stream completed.
 unsafe impl DeviceAllocator for CachingAllocator {
+    #[track_caller]
     fn allocate(&self, bytes: usize, alignment: usize, stream: u64) -> Result<u64> {
         if alignment > K_MIN_BLOCK_SIZE {
             return Err(Error::unsupported(format!(
@@ -1486,6 +1550,7 @@ unsafe impl DeviceAllocator for CachingAllocator {
         self.malloc(bytes, stream)
     }
 
+    #[track_caller]
     fn free(&self, ptr: u64, _bytes: usize, _stream: u64) {
         // A failure leaves the block outside the cache: it is never reused, never unmapped.
         let _ = self.free_ptr(ptr);

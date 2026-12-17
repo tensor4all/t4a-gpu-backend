@@ -37,10 +37,12 @@ pub unsafe trait DeviceAllocator: Send + Sync + 'static {
     /// # Errors
     ///
     /// [`crate::Error::OutOfMemory`] when the request cannot be met, and any other typed error.
+    #[track_caller]
     fn allocate(&self, bytes: usize, alignment: usize, stream: u64) -> Result<u64>;
 
     /// Stream-ordered free: all outstanding uses of `ptr` are ordered before this point on
     /// `stream`.
+    #[track_caller]
     fn free(&self, ptr: u64, bytes: usize, stream: u64);
 
     /// `(used, reserved)` for `Stats::pool_used_bytes` / `Stats::pool_reserved_bytes`.

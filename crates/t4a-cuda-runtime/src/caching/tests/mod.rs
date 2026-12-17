@@ -831,7 +831,7 @@ fn fallback_trace_lines_report_the_pool_free_blocks_largest_first() {
         alloc_size: 4 * GIB,
         block: None,
     };
-    let lines = state.fallback_trace_lines(4 * GIB, &params, "initial");
+    let lines = state.fallback_trace_lines(4 * GIB, &params, "initial", None);
     assert_eq!(
         lines[0],
         "[t4a-caching-trace] alloc_block req=4294967296 rounded=4294967296 stream=1 pool=large attempt=initial nfree=2 shown=2 filtered=false"
@@ -844,7 +844,11 @@ fn fallback_trace_lines_report_the_pool_free_blocks_largest_first() {
     );
     assert!(lines[1].contains(" off=0 seg_base=0x"), "{}", lines[1]);
     assert!(lines[1].contains(" seg_size="), "{}", lines[1]);
-    assert!(lines[1].ends_with(" expandable=true"), "{}", lines[1]);
+    assert!(lines[1].contains(" expandable=true"), "{}", lines[1]);
+    // The 8 GiB free block carries alloc/free caller tags; the 4 GiB block does not.
+    assert!(lines[1].contains(" alloc_caller="), "{}", lines[1]);
+    assert!(lines[1].contains(" free_caller="), "{}", lines[1]);
+    assert!(!lines[2].contains(" alloc_caller="), "{}", lines[2]);
     assert!(
         lines[2].starts_with("[t4a-caching-trace] free stream=2 size="),
         "{}",
@@ -875,11 +879,45 @@ fn fallback_trace_lines_filter_an_oversized_free_list_to_eight_gib_blocks() {
         alloc_size: 4 * MIB,
         block: None,
     };
-    let lines = state.fallback_trace_lines(4 * MIB, &params, "initial");
+    let lines = state.fallback_trace_lines(4 * MIB, &params, "initial", None);
     assert_eq!(lines.len(), 1);
     assert!(
         lines[0].ends_with(" nfree=65 shown=0 filtered=true"),
         "{}",
         lines[0]
+    );
+}
+
+#[test]
+fn fallback_trace_lines_emit_caller_tags_for_eight_gib_blocks() {
+    const GIB: usize = 1 << 30;
+    let (a, _) = allocator(64 * GIB, 64 * GIB);
+    let cached = a.malloc(8 * GIB, 2).unwrap();
+    a.free_ptr(cached).unwrap();
+    let state = a.lock();
+    let params = AllocParams {
+        stream: 1,
+        size: 8 * GIB,
+        pool: LARGE,
+        alloc_size: 8 * GIB,
+        block: None,
+    };
+    let caller = std::panic::Location::caller();
+    let lines = state.fallback_trace_lines(8 * GIB, &params, "initial", Some(caller));
+    assert_eq!(lines.len(), 2);
+    assert!(
+        lines[0].contains(" alloc_caller=crates/t4a-cuda-runtime/src/caching/tests/mod.rs:"),
+        "{}",
+        lines[0]
+    );
+    assert!(
+        lines[1].contains(" alloc_caller=crates/t4a-cuda-runtime/src/caching/tests/mod.rs:"),
+        "{}",
+        lines[1]
+    );
+    assert!(
+        lines[1].contains(" free_caller=crates/t4a-cuda-runtime/src/caching/tests/mod.rs:"),
+        "{}",
+        lines[1]
     );
 }
