@@ -236,6 +236,8 @@ pub struct MemAllocationProp {
     pub win32_handle_metadata: *mut c_void,
     /// `allocFlags` (`compressionType`, `gpuDirectRDMACapable`, `usage`).
     pub alloc_flags: [u8; 4],
+    /// Explicit tail padding so every byte passed to the driver is initialised.
+    padding: [u8; 4],
 }
 
 impl MemAllocationProp {
@@ -250,6 +252,7 @@ impl MemAllocationProp {
             },
             win32_handle_metadata: std::ptr::null_mut(),
             alloc_flags: [0; 4],
+            padding: [0; 4],
         }
     }
 }

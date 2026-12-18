@@ -1,4 +1,4 @@
-//! The allocation domain (one stream, one explicit pool) and its buffers.
+//! The allocation domain (one stream, one caching allocator) and its buffers.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};

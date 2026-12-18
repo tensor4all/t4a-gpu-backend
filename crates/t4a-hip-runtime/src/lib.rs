@@ -1,7 +1,7 @@
 //! A standalone HIP execution runtime.
 //!
-//! `t4a-hip-runtime` owns one real HIP stream, one explicitly created memory pool and
-//! one allocation domain per [`Runtime`], ordered host copies, and a raw seam
+//! `t4a-hip-runtime` owns one real HIP stream, one allocation domain per [`Runtime`],
+//! ordered host copies, and a raw seam
 //! ([`Runtime::with_raw`]) through which a vendor library runs on that exact stream with
 //! pool-owned memory. It depends on no tensor, graph, AD or vendor-library crate; the
 //! ROCm libraries are loaded at run time by `t4a-hip-sys`.
@@ -15,8 +15,12 @@
 //! - One [`Runtime`] is one execution owner: submission takes `&mut Runtime`.
 //! - [`Buffer`] handles carry no submission authority. Their last drop queues
 //!   `hipFreeAsync` on the owning stream, after every use already queued there.
-//! - Memory comes from the runtime's own `hipMemPool`, so [`Runtime::pool_stats`]
-//!   accounts for it. A vendor workspace is taken from the same pool through
+//! - Memory comes from a coalescing [`CachingAllocator`]: HIP virtual memory management
+//!   (ROCm 7+) mapped in units of the driver's allocation granularity when available,
+//!   and synchronous `hipMalloc`/`hipFree` backing with the same split/coalesce,
+//!   event-retirement, OOM-retry and accounting contract otherwise. `Runtime::open`
+//!   selects automatically unless `TENFERRO_HIP_ALLOCATOR=vmm|fallback` overrides it.
+//!   A vendor workspace is taken from the same allocator through
 //!   [`RawScope::alloc_zeroed`].
 //! - Pointer classes are explicit: [`Runtime::pointer_class`] tells device memory from
 //!   host memory before a vendor call that would fault on the wrong one.

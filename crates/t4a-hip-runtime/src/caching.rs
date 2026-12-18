@@ -475,12 +475,6 @@ impl Segment {
             let _ = driver.mem_release(handle);
             return Err(error);
         }
-        if let Err(error) = driver.set_access(ptr, map_len) {
-            // Roll back both the mapping and the physical handle.
-            let _ = driver.mem_unmap(ptr, map_len);
-            let _ = driver.mem_release(handle);
-            return Err(error);
-        }
         mappings.insert(
             ptr,
             Mapping {
@@ -488,6 +482,34 @@ impl Segment {
                 handle,
             },
         );
+        // ROCm 7.2.1 can reject hipMemSetAccess on a range adjacent to an existing
+        // mapping depending on load order, while accepting the whole contiguous mapped
+        // run. Set access over that run (idempotent for earlier mappings).
+        let (mut span_start, mut span_end) = (ptr, ptr + map_len as u64);
+        loop {
+            let mut changed = false;
+            for (&p, m) in mappings.iter() {
+                let end = p + m.size as u64;
+                if end == span_start && p < span_start {
+                    span_start = p;
+                    changed = true;
+                }
+                if p == span_end && end > span_end {
+                    span_end = end;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        if let Err(error) = driver.set_access(span_start, (span_end - span_start) as usize) {
+            // Roll back the new mapping and physical handle.
+            mappings.remove(&ptr);
+            let _ = driver.mem_unmap(ptr, map_len);
+            let _ = driver.mem_release(handle);
+            return Err(error);
+        }
         Ok(map_len)
     }
 
@@ -763,6 +785,129 @@ impl State {
         self.release_blocks(SMALL)
     }
 
+    /// Split a free mapped block at `offset`, returning the new right-hand block id.
+    fn split_free_block(&mut self, id: BlockId, offset: usize) -> BlockId {
+        let (stream, pool, rc, ptr, size, segment, next) = {
+            let b = self.b(id);
+            assert!(!b.allocated && b.mapped && b.event_count == 0 && b.stream_uses.is_empty());
+            assert!(offset > 0 && offset < b.size);
+            (
+                b.stream,
+                b.pool,
+                b.registration_counter,
+                b.ptr,
+                b.size,
+                b.segment,
+                b.next,
+            )
+        };
+        self.erase_from_blocks(id);
+        let mut right = Block::new(stream, size - offset, pool, ptr + offset as u64, segment);
+        right.registration_counter = rc;
+        right.next = next;
+        right.prev = Some(id);
+        let right = self.new_block(right);
+        {
+            let b = self.bm(id);
+            b.size = offset;
+            b.next = Some(right);
+        }
+        if let Some(n) = next {
+            self.bm(n).prev = Some(right);
+        }
+        self.insert_into_blocks(id);
+        self.insert_into_blocks(right);
+        right
+    }
+
+    /// Unmap one wholly free mapping range, splitting surrounding free blocks as needed.
+    fn unmap_free_mapping(
+        &mut self,
+        seg_id: SegmentId,
+        map_ptr: u64,
+        map_len: usize,
+    ) -> Result<()> {
+        // Find the block containing map_ptr and verify its whole mapping is free and mapped.
+        let start = self
+            .blocks
+            .iter()
+            .find(|(_, b)| {
+                b.segment == seg_id && b.ptr <= map_ptr && b.ptr + b.size as u64 > map_ptr
+            })
+            .map(|(&id, _)| id);
+        let Some(start) = start else {
+            return Ok(());
+        };
+        {
+            let b = self.b(start);
+            if b.allocated || b.event_count > 0 || !b.stream_uses.is_empty() || !b.mapped {
+                return Ok(());
+            }
+        }
+        let map_end = map_ptr + map_len as u64;
+        // Verify coverage of the whole mapping by free mapped blocks.
+        let mut cursor = Some(start);
+        let mut covered = map_ptr;
+        while covered < map_end {
+            let Some(id) = cursor else {
+                return Ok(());
+            };
+            let b = self.b(id);
+            if b.allocated || b.event_count > 0 || !b.stream_uses.is_empty() || !b.mapped {
+                return Ok(());
+            }
+            if b.ptr <= covered && covered < b.ptr + b.size as u64 {
+                covered = b.ptr + b.size as u64;
+            } else {
+                return Ok(());
+            }
+            if covered >= map_end {
+                break;
+            }
+            cursor = b.next;
+        }
+        if covered < map_end {
+            return Ok(());
+        }
+        // Align boundaries to block boundaries.
+        let target = {
+            let b = self.b(start);
+            if b.ptr < map_ptr {
+                self.split_free_block(start, (map_ptr - b.ptr) as usize)
+            } else {
+                start
+            }
+        };
+        let target_end = self.b(target).ptr + self.b(target).size as u64;
+        if target_end > map_end {
+            self.split_free_block(target, (map_end - map_ptr) as usize);
+        }
+        assert_eq!(self.b(target).ptr, map_ptr);
+        assert_eq!(self.b(target).size, map_len);
+        // The stream is synchronised inside unmap_mapping before unmapping.
+        let unmapped = {
+            let seg = self.segments.get_mut(&seg_id).expect("live segment");
+            seg.unmap_mapping(self.driver.as_mut(), map_ptr)?
+        };
+        if unmapped == 0 {
+            return Ok(());
+        }
+        self.erase_from_blocks(target);
+        {
+            let b = self.bm(target);
+            b.size = unmapped;
+            b.mapped = false;
+        }
+        let prev = self.b(target).prev;
+        self.try_merge_blocks(target, prev);
+        let next = self.b(target).next;
+        self.try_merge_blocks(target, next);
+        self.insert_unmapped(target);
+        self.stats.reserved_bytes -= unmapped as u64;
+        self.stats.num_device_free += 1;
+        Ok(())
+    }
+
     fn release_blocks(&mut self, pool: usize) -> Result<()> {
         let segment_ids: Vec<SegmentId> = self
             .blocks
@@ -771,102 +916,16 @@ impl State {
             .map(|(_, b)| b.segment)
             .collect();
         for seg_id in segment_ids {
-            if self.segments.get(&seg_id).is_none() {
+            if !self.segments.contains_key(&seg_id) {
                 continue;
             }
-            // Unmap every mapping whose whole range consists of idle free blocks.
             let mappings = self
                 .segments
                 .get(&seg_id)
                 .map(Segment::mappings)
                 .unwrap_or_default();
             for (map_ptr, map_len) in mappings {
-                let mut bid = self
-                    .blocks
-                    .iter()
-                    .find(|(_, b)| b.segment == seg_id && b.ptr == map_ptr)
-                    .map(|(&id, _)| id);
-                let mut covered = 0usize;
-                let mut all_free = bid.is_some();
-                while let Some(id) = bid {
-                    let b = self.b(id);
-                    if covered > map_len
-                        || b.ptr != map_ptr + covered as u64
-                        || b.allocated
-                        || b.event_count > 0
-                        || !b.stream_uses.is_empty()
-                        || !b.mapped
-                    {
-                        all_free = false;
-                        break;
-                    }
-                    covered += b.size;
-                    if covered > map_len {
-                        all_free = false;
-                        break;
-                    }
-                    if covered == map_len {
-                        break;
-                    }
-                    bid = b.next;
-                }
-                if !(all_free && covered == map_len) {
-                    continue;
-                }
-                let unmapped = {
-                    let seg = self.segments.get_mut(&seg_id).expect("live segment");
-                    seg.unmap_mapping(self.driver.as_mut(), map_ptr)?
-                };
-                if unmapped == 0 {
-                    continue;
-                }
-                let mut ids = Vec::new();
-                let mut bid = self
-                    .blocks
-                    .iter()
-                    .find(|(_, b)| b.segment == seg_id && b.ptr == map_ptr)
-                    .map(|(&id, _)| id);
-                while let Some(id) = bid {
-                    ids.push(id);
-                    let b = self.b(id);
-                    if b.ptr + b.size as u64 >= map_ptr + unmapped as u64 {
-                        break;
-                    }
-                    bid = b.next;
-                }
-                let first = *ids.first().expect("covered block");
-                let last = *ids.last().expect("covered block");
-                for &id in ids.iter().skip(1) {
-                    let b = self.b(id);
-                    self.pools[b.pool].blocks.remove(&b.size_key());
-                    self.blocks.remove(&id);
-                }
-                let before = self.b(first).prev;
-                let after = self.b(last).next;
-                {
-                    let b = self.b(first);
-                    self.pools[b.pool].blocks.remove(&b.size_key());
-                }
-                {
-                    let b = self.bm(first);
-                    b.size = unmapped;
-                    b.mapped = false;
-                    b.next = after;
-                    b.prev = before;
-                }
-                if let Some(p) = before {
-                    self.bm(p).next = Some(first);
-                }
-                if let Some(n) = after {
-                    self.bm(n).prev = Some(first);
-                }
-                self.insert_unmapped(first);
-                let prev = self.b(first).prev;
-                self.try_merge_blocks(first, prev);
-                let next = self.b(first).next;
-                self.try_merge_blocks(first, next);
-                self.stats.reserved_bytes -= unmapped as u64;
-                self.stats.num_device_free += 1;
+                self.unmap_free_mapping(seg_id, map_ptr, map_len)?;
             }
             // Destroy a segment that holds only one idle free block covering it wholly.
             let empty = self
@@ -887,12 +946,13 @@ impl State {
                 let Some(seg) = self.segments.remove(&seg_id) else {
                     continue;
                 };
-                let b = self.blocks.remove(&block_id).expect("block");
-                if b.mapped {
+                let mapped = self.b(block_id).mapped;
+                if mapped {
                     self.erase_from_blocks(block_id);
                 } else {
                     self.erase_unmapped(block_id);
                 }
+                self.blocks.remove(&block_id);
                 let was_fallback = seg.is_fallback();
                 let seg_size = seg.size;
                 seg.destroy(self.driver.as_mut())?;
@@ -918,7 +978,8 @@ impl State {
             };
             let seg_id = self.next_segment;
             self.next_segment += 1;
-            let mut block = Block::new(stream, size, pool, seg.ptr, seg_id);
+            let ptr = seg.ptr;
+            let mut block = Block::new(stream, size, pool, ptr, seg_id);
             block.registration_counter = next_registration_counter();
             self.segments.insert(seg_id, seg);
             self.stats.segments = self.segments.len();
@@ -1024,6 +1085,23 @@ impl State {
         Ok(true)
     }
 
+    /// Remove a fresh segment whose first mapping attempt failed, so it does not leak.
+    fn cleanup_fresh_candidate(&mut self, candidate: BlockId) {
+        let Some(block) = self.blocks.get(&candidate) else {
+            return;
+        };
+        if block.prev.is_some() || block.next.is_some() {
+            return;
+        }
+        let seg_id = block.segment;
+        let _ = self.erase_unmapped(candidate);
+        self.blocks.remove(&candidate);
+        if let Some(seg) = self.segments.remove(&seg_id) {
+            let _ = seg.destroy(self.driver.as_mut());
+            self.stats.segments = self.segments.len();
+        }
+    }
+
     fn try_allocate_expandable_block(
         &mut self,
         stream: u64,
@@ -1035,19 +1113,16 @@ impl State {
         };
         if !self.b(candidate).mapped {
             let to_map = self.b(candidate).size.min(size);
-            if !self.map_block(candidate, to_map)? {
-                // The new segment has no blocks in the index yet if map failed on a fresh
-                // segment; clean it up so it does not leak.
-                if self.b(candidate).prev.is_none() && self.b(candidate).next.is_none() {
-                    let seg_id = self.b(candidate).segment;
-                    let b = self.blocks.remove(&candidate).expect("candidate");
-                    let _ = self.erase_unmapped(candidate);
-                    if let Some(seg) = self.segments.remove(&seg_id) {
-                        let _ = seg.destroy(self.driver.as_mut());
-                        self.stats.segments = self.segments.len();
-                    }
-                    let _ = b;
+            let mapped = self.map_block(candidate, to_map);
+            let ok = match mapped {
+                Ok(ok) => ok,
+                Err(error) => {
+                    self.cleanup_fresh_candidate(candidate);
+                    return Err(error);
                 }
+            };
+            if !ok {
+                self.cleanup_fresh_candidate(candidate);
                 return Ok(None);
             }
         }
@@ -1369,3 +1444,6 @@ impl Drop for CachingAllocator {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

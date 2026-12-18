@@ -268,7 +268,11 @@ impl Runtime {
         self.domain.pool_stats()
     }
 
-    /// Return cached pool memory above `keep_bytes` to the device.
+    /// Release the allocator's cached idle ranges/backing allocations.
+    ///
+    /// The HIP caching allocator releases whole idle mapped ranges (or fallback backing
+    /// allocations) and keeps live blocks mapped; `keep_bytes` is accepted for API
+    /// compatibility and does not retain partial idle memory.
     ///
     /// # Errors
     ///

@@ -10,12 +10,40 @@ integrated, `totalGlobalMem` 34,359,738,368 bytes), ROCm 7.2.4 packages
 (`hipRuntimeGetVersion` 70253211, rocBLAS `5.2.0.dabb6df2b9`), `rustc 1.100.0`,
 `HSA_OVERRIDE_GFX_VERSION` unset.
 
+## HIP caching allocator (#3030 PR 3)
+
+`t4a-hip-runtime` now backs every `Buffer` and raw-scope workspace allocation with
+`CachingAllocator`. The block policy is the same as `t4a-cuda-runtime`'s: 512 B rounding,
+small/large pools (<= 1 MiB vs larger), best-fit per `(stream, pool)`, split on
+allocation, coalesce on free, foreign-stream retirement with events, and a
+release-cache-then-retry-once OOM path.
+
+- **VMM path (ROCm 7+, `hipDeviceAttributeVirtualMemoryManagementSupported == 1`).** One
+  virtual range per (stream, pool) is reserved with `hipMemAddressReserve`; physical
+  memory is created/mapped on demand with `hipMemCreate`/`hipMemMap` in whole multiples
+  of `hipMemGetAllocationGranularity` (4 KiB on gfx1150/gfx1151), and `hipMemSetAccess`
+  is applied over the whole contiguous mapped run. ROCm rejects an isolated adjacent
+  `hipMemSetAccess` in some load orders on ROCm 7.2.1, hence the combined span. Idle
+  mapped ranges are unmapped/released only on cache release (OOM retry or `trim_pool`).
+- **Fallback path.** Without VMM symbols/attribute the allocator uses synchronous
+  `hipMalloc`/`hipFree` with the same block policy and accounting; idle backing
+  allocations are freed whole on cache release or OOM retry. `Runtime::open_with_mode`
+  and `TENFERRO_HIP_ALLOCATOR=fallback` force it on a VMM-capable device for testing.
+- **Selection.** `TENFERRO_HIP_ALLOCATOR` accepts `auto` (default: VMM when available,
+  else fallback), `vmm` (require VMM), or `fallback`. Single-stream runtimes use a
+  private allocator; `Runtime::open_with_allocator` shares one allocator across streams
+  so `record_stream` + events govern cross-stream reuse.
+- **Accounting and OOM.** `CachingAllocatorStats` reports allocated, active, reserved,
+  segments, retries, OOMs and map/unmap counts; `Runtime::pool_stats` exposes
+  `allocated_bytes` as used and `reserved_bytes` as reserved. `trim_pool` releases all
+  wholly idle ranges/backing allocations while keeping live blocks mapped.
+
 ## 1. Boundary
 
 | Crate | Role | Depends on |
 | --- | --- | --- |
 | `t4a-hip-sys` | run-time loaded `libamdhip64`, `librocblas`, `librocsolver` function tables and the C types they pass; the load-time rules in §3 | `libc` (Linux), `thiserror` |
-| `t4a-hip-runtime` | one stream, one explicit `hipMemPool`, stream-ordered buffers, blocking copies, pointer classification, a raw vendor scope | `t4a-hip-sys`, `thiserror` |
+| `t4a-hip-runtime` | one stream, one coalescing caching allocator (HIP VMM with driver granularity, synchronous fallback), stream-ordered buffers, blocking copies, pointer classification, a raw vendor scope | `t4a-hip-sys`, `thiserror` |
 | test target of `t4a-hip-runtime` | the `Rocblas` seam (`tests/support/rocblas_seam.rs`), the mirror of tenferro-gpu's `Cublas` + `GemmRequest` | the two crates |
 
 The seam is test code on purpose. On CUDA the vendor adapter lives in the consumer

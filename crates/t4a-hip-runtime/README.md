@@ -1,9 +1,13 @@
 # t4a-hip-runtime
 
-A standalone HIP execution runtime: one real non-blocking stream, one explicitly created
-`hipMemPool` and one allocation-domain identity per runtime, stream-ordered buffers,
-blocking host copies, pointer classification, and a raw scope through which a vendor
-library (rocBLAS, rocSOLVER) runs on that exact stream with pool-owned workspace.
+A standalone HIP execution runtime: one real non-blocking stream, one allocation-domain
+identity per runtime, stream-ordered buffers, blocking host copies, pointer
+classification, and a raw scope through which a vendor library (rocBLAS, rocSOLVER) runs
+on that exact stream with allocator-owned workspace. Device memory comes from a
+coalescing caching allocator backed by HIP VMM (`hipMemCreate`/`hipMemMap`/
+`hipMemSetAccess`, ROCm 7+) mapped in driver granularity units, with a synchronous
+`hipMalloc`/`hipFree` fallback when VMM is unavailable; `TENFERRO_HIP_ALLOCATOR` selects
+`auto` (default), `vmm`, or `fallback`.
 
 It depends on no tensor, graph, AD or vendor-library crate, and links no ROCm library:
 the tables come from `t4a-hip-sys` at run time.
