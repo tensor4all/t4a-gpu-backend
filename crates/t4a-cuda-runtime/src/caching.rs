@@ -567,6 +567,10 @@ impl Backend for Segments {
         Error::OutOfMemory { bytes }
     }
 
+    fn segment_base(&self, segment: SegmentId) -> Option<u64> {
+        self.segments.get(&segment).map(|s| s.ptr)
+    }
+
     /// Print one stderr line for a >= 8 GiB request that missed `get_free_block` and is
     /// falling back to `alloc_block`.
     fn trace_alloc_block_fallback(

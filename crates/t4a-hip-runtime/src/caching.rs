@@ -804,6 +804,10 @@ impl Backend for Segments {
     fn out_of_memory(bytes: usize) -> Error {
         Error::OutOfMemory { bytes }
     }
+
+    fn segment_base(&self, segment: SegmentId) -> Option<u64> {
+        self.segments.get(&segment).map(|s| s.ptr)
+    }
 }
 
 impl Segments {

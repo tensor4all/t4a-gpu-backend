@@ -42,6 +42,8 @@ const MAX_NON_SPLIT_ROUNDING_SIZE: usize = 20_971_520;
 pub const SMALL: usize = 0;
 /// Index of the large pool (`large_blocks`).
 pub const LARGE: usize = 1;
+/// Environment variable that turns on per-request block tracing (`T4A_CACHING_TRACE_BLOCKS`).
+pub const TRACE_BLOCKS_ENV: &str = "T4A_CACHING_TRACE_BLOCKS";
 
 /// Identifier of a block in a [`BlockCore`].
 pub type BlockId = u64;
@@ -221,6 +223,17 @@ pub trait Backend {
 
     /// The out-of-memory error for a request of `bytes`.
     fn out_of_memory(bytes: usize) -> Self::Error;
+
+    /// The base address of `segment`, for `T4A_CACHING_TRACE_BLOCKS`.
+    fn segment_base(&self, _segment: SegmentId) -> Option<u64> {
+        None
+    }
+
+    /// Emit one `T4A_CACHING_TRACE_BLOCKS` line. The default writes it to standard error.
+    fn emit_trace_line(&self, line: &str) {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr().lock(), "{line}");
+    }
 
     /// Called before each `alloc_block` attempt after `get_free_block` missed.
     fn trace_alloc_block_fallback(
@@ -854,6 +867,81 @@ impl BlockCore {
     }
 }
 
+/// One free mapped block of the request's pool in a `T4A_CACHING_TRACE_BLOCKS` line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TraceFreeBlock {
+    stream: u64,
+    size: usize,
+    segment: SegmentId,
+    offset: Option<usize>,
+}
+
+/// The free mapped blocks of `pool`, sorted by stream and address, with offsets resolved now
+/// (before any allocation or cache release can destroy the segment).
+fn snapshot_free_blocks(
+    core: &BlockCore,
+    pool: usize,
+    segment_base: impl Fn(SegmentId) -> Option<u64>,
+) -> Vec<TraceFreeBlock> {
+    let mut free: Vec<_> = core.pools[pool]
+        .blocks
+        .values()
+        .map(|&id| {
+            let b = core.b(id);
+            TraceFreeBlock {
+                stream: b.stream,
+                size: b.size,
+                segment: b.segment,
+                offset: segment_base(b.segment).map(|base| (b.ptr - base) as usize),
+            }
+        })
+        .collect();
+    free.sort_unstable_by_key(|b| (b.stream, b.segment, b.offset));
+    free
+}
+
+/// Format the `T4A_CACHING_TRACE_BLOCKS` line for one allocation request.
+fn format_trace_blocks_line(
+    orig_size: usize,
+    size: usize,
+    stream: u64,
+    pool: usize,
+    path: &str,
+    free: &[TraceFreeBlock],
+) -> String {
+    let pool_name = if pool == LARGE { "large" } else { "small" };
+    let list: Vec<String> = free
+        .iter()
+        .map(|b| {
+            let off = match b.offset {
+                Some(off) => off.to_string(),
+                None => "?".to_string(),
+            };
+            format!(
+                "(stream={},size={},seg={},off={})",
+                b.stream, b.size, b.segment, off
+            )
+        })
+        .collect();
+    format!(
+        "[t4a-caching-trace-blocks] req={} rounded={} stream={} pool={} path={} nfree={} free=[{}]",
+        orig_size,
+        size,
+        stream,
+        pool_name,
+        path,
+        list.len(),
+        list.join(", ")
+    )
+}
+
+/// Whether `T4A_CACHING_TRACE_BLOCKS` is set to a value other than empty or `0`.
+fn trace_blocks_enabled() -> bool {
+    std::env::var(TRACE_BLOCKS_ENV)
+        .ok()
+        .is_some_and(|value| !value.is_empty() && value != "0")
+}
+
 /// `release_cached_blocks` for the default pools: synchronise every outstanding event so
 /// retired blocks return to their pools, then release idle ranges of the large pool and then
 /// of the small pool.
@@ -874,44 +962,113 @@ pub fn malloc<B: Backend + ?Sized>(
     orig_size: usize,
     stream: u64,
 ) -> Result<u64, B::Error> {
-    // prepare_for_malloc (no active captures).
-    core.retry_pending_frees(backend.events())?;
-    core.process_events(backend.events())?;
+    let trace = trace_blocks_enabled();
+    let rounded = BlockCore::round_size(orig_size);
+    let trace_free_at = |backend: &B, core: &BlockCore, pool: usize| -> Vec<TraceFreeBlock> {
+        if trace {
+            snapshot_free_blocks(core, pool, |segment| backend.segment_base(segment))
+        } else {
+            Vec::new()
+        }
+    };
+    let emit = |backend: &B, size: usize, pool: usize, path: &str, free: &[TraceFreeBlock]| {
+        if trace {
+            let line = format_trace_blocks_line(orig_size, size, stream, pool, path, free);
+            backend.emit_trace_line(&line);
+        }
+    };
+    let early_size = rounded.unwrap_or(orig_size);
+    let early_pool = BlockCore::get_pool(early_size);
 
-    let Some(size) = BlockCore::round_size(orig_size) else {
+    // prepare_for_malloc (no active captures).
+    if let Err(error) = core.retry_pending_frees(backend.events()) {
+        let free = trace_free_at(backend, core, early_pool);
+        emit(backend, early_size, early_pool, "error_prepare", &free);
+        return Err(error);
+    }
+    if let Err(error) = core.process_events(backend.events()) {
+        let free = trace_free_at(backend, core, early_pool);
+        emit(backend, early_size, early_pool, "error_prepare", &free);
+        return Err(error);
+    }
+
+    let Some(size) = rounded else {
         core.stats.num_ooms += 1;
+        let free = trace_free_at(backend, core, early_pool);
+        emit(backend, early_size, early_pool, "oom_round_size", &free);
         return Err(B::out_of_memory(orig_size));
     };
     let pool = BlockCore::get_pool(size);
+    let trace_free = trace_free_at(backend, core, pool);
+    let pre_segments: HashSet<SegmentId> = if trace {
+        core.blocks.values().map(|b| b.segment).collect()
+    } else {
+        HashSet::new()
+    };
     let mut params = AllocParams {
         stream,
         size,
         pool,
         block: None,
     };
+    let emit_trace = |backend: &B, path: &str| {
+        emit(backend, size, pool, path, &trace_free);
+    };
 
     // First, try to get a block from the existing pool.
     let mut block_found = core.get_free_block(&mut params);
+    let reused = block_found;
+    let mut retried = false;
 
     // Can't reuse an existing block; try to get a new one.
     if !block_found {
         backend.trace_alloc_block_fallback(core, orig_size, &params, "initial");
-        block_found = alloc_block(core, backend, &mut params, false)?;
+        block_found = match alloc_block(core, backend, &mut params, false) {
+            Ok(found) => found,
+            Err(error) => {
+                emit_trace(backend, "error");
+                return Err(error);
+            }
+        };
         // `release_available_cached_blocks` returns at once with the default (unlimited)
         // `max_split_size`, so the next step is releasing the whole cache.
         if !block_found {
-            release_cached_blocks(core, backend)?;
+            if let Err(error) = release_cached_blocks(core, backend) {
+                emit_trace(backend, "error_release");
+                return Err(error);
+            }
+            retried = true;
             backend.trace_alloc_block_fallback(core, orig_size, &params, "after_release_cached");
-            block_found = alloc_block(core, backend, &mut params, true)?;
+            block_found = match alloc_block(core, backend, &mut params, true) {
+                Ok(found) => found,
+                Err(error) => {
+                    emit_trace(backend, "error_retry");
+                    return Err(error);
+                }
+            };
         }
     }
 
     if !block_found {
         core.stats.num_ooms += 1;
+        emit_trace(backend, if retried { "oom_after_retry" } else { "oom" });
         return Err(B::out_of_memory(orig_size));
     }
 
     let block = params.block.expect("found");
+    if trace {
+        let path = if reused {
+            "reuse"
+        } else {
+            match (retried, pre_segments.contains(&core.b(block).segment)) {
+                (false, false) => "new_segment",
+                (false, true) => "extend_segment",
+                (true, false) => "retry_new_segment",
+                (true, true) => "retry_extend_segment",
+            }
+        };
+        emit_trace(backend, path);
+    }
     let split_remainder = core.should_split(block, params.size);
     let block = core.alloc_found_block(&params, orig_size, split_remainder);
     let ptr = core.b(block).ptr;
