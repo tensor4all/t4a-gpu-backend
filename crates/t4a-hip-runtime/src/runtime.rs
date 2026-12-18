@@ -1,4 +1,4 @@
-//! The execution owner: one HIP stream, one explicit pool, one allocation domain.
+//! The execution owner: one HIP stream, one caching allocator, one allocation domain.
 
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -11,6 +11,7 @@ use t4a_hip_sys::{
     HIP_MEMORY_TYPE_UNREGISTERED,
 };
 
+use crate::caching::{AllocatorMode, CachingAllocator};
 use crate::device::{check, device_info, DeviceInfo};
 use crate::error::{Error, Result};
 use crate::memory::{Buffer, Domain, PoolStats};
@@ -38,9 +39,9 @@ pub enum PointerClass {
 
 /// A HIP execution owner.
 ///
-/// One runtime owns one real non-blocking stream, one explicitly created memory pool
-/// and one allocation-domain identity. Opening the same ordinal twice yields two
-/// independent runtimes with different streams and pools. Submission takes
+/// One runtime owns one real non-blocking stream, one caching allocator (or a shared
+/// one) and one allocation-domain identity. Opening the same ordinal twice yields two
+/// independent runtimes with different streams and allocators. Submission takes
 /// `&mut Runtime`, so a runtime is `Send` but not `Sync`.
 pub struct Runtime {
     domain: Arc<Domain>,
@@ -103,29 +104,54 @@ impl DomainAnchor {
 }
 
 impl Runtime {
-    /// Open `ordinal` and create its stream and pool.
+    /// Open `ordinal` and create its stream and allocator.
     ///
     /// # Errors
     ///
     /// [`Error::Unavailable`] when HIP is absent, [`Error::LibraryUnusable`] or
     /// [`Error::MissingSymbol`] for a broken or partial install, [`Error::DuplicateRuntime`] when another `libamdhip64` is
     /// already mapped, [`Error::Configuration`] for an empty
-    /// `HSA_OVERRIDE_GFX_VERSION`, [`Error::InvalidDevice`] for an unknown ordinal, [`Error::Unsupported`] when the device has no memory pools, and
-    /// [`Error::Hip`] for a failing HIP call.
+    /// `HSA_OVERRIDE_GFX_VERSION`, [`Error::InvalidDevice`] for an unknown ordinal,
+    /// [`Error::Unsupported`] when `TENFERRO_HIP_ALLOCATOR=vmm` is requested without
+    /// VMM, and [`Error::Hip`] for a failing HIP call.
     pub fn open(ordinal: usize) -> Result<Runtime> {
+        let mode = allocator_mode_from_env()?;
+        Runtime::open_with_mode(ordinal, mode)
+    }
+
+    /// Open `ordinal` with an explicit allocator backing selection.
+    ///
+    /// # Errors
+    ///
+    /// As [`Runtime::open`], plus [`Error::Unsupported`] when
+    /// [`AllocatorMode::Vmm`] is requested on a device without VMM.
+    pub fn open_with_mode(ordinal: usize, mode: AllocatorMode) -> Result<Runtime> {
+        let allocator = CachingAllocator::open(ordinal, mode)?;
+        Runtime::open_with_allocator(ordinal, allocator)
+    }
+
+    /// Open `ordinal` sharing an existing caching allocator (for multiple streams on
+    /// one device).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidDevice`] for an unknown ordinal, [`Error::InvalidArgument`]
+    /// when the allocator belongs to another ordinal, and HIP open errors.
+    pub fn open_with_allocator(
+        ordinal: usize,
+        allocator: Arc<CachingAllocator>,
+    ) -> Result<Runtime> {
         let hip = HipTable::load()?;
         let device = device_info(ordinal)?;
-        if !device.memory_pools {
-            return Err(Error::Unsupported {
-                detail: format!(
-                    "device {ordinal} ({}) has no stream-ordered memory pools",
-                    device.gcn_arch_name
-                ),
-            });
+        if allocator.ordinal() != ordinal {
+            return Err(Error::invalid(format!(
+                "allocator belongs to device {}, not {ordinal}",
+                allocator.ordinal()
+            )));
         }
-        let ordinal =
+        let ordinal_i32 =
             i32::try_from(ordinal).map_err(|_| Error::InvalidDevice { ordinal, count: 0 })?;
-        let domain = Domain::create(hip, ordinal)?;
+        let domain = Domain::create(hip, ordinal_i32, allocator)?;
         Ok(Runtime {
             domain,
             device,
@@ -231,19 +257,23 @@ impl Runtime {
         self.domain.synchronize()
     }
 
-    /// Bytes this runtime's pool holds.
+    /// Allocator accounting snapshot for this runtime (allocator-wide when shared).
     ///
     /// Memory a vendor library allocates on its own is not here; that is why vendor
-    /// workspaces are handed pool buffers.
+    /// workspaces are handed allocator buffers.
     ///
     /// # Errors
     ///
-    /// [`Error::Hip`] when the pool cannot be queried.
+    /// This snapshot is in-memory; no HIP call is made.
     pub fn pool_stats(&self) -> Result<PoolStats> {
         self.domain.pool_stats()
     }
 
-    /// Return cached pool memory above `keep_bytes` to the device.
+    /// Release the allocator's cached idle ranges/backing allocations when reserved
+    /// memory exceeds `keep_bytes`.
+    ///
+    /// At or below `keep_bytes` the cache is kept. Above it, whole idle mapped ranges (or
+    /// fallback backing allocations) are released; live blocks stay mapped.
     ///
     /// # Errors
     ///
@@ -309,6 +339,23 @@ impl Drop for Runtime {
     fn drop(&mut self) {
         // Best effort; buffers still alive keep the stream and pool alive.
         let _ = self.domain.synchronize();
+    }
+}
+
+/// Parse `TENFERRO_HIP_ALLOCATOR` (`None`/empty/`auto` => automatic VMM-or-fallback,
+/// `vmm` => require VMM, `fallback` => synchronous `hipMalloc`/`hipFree`).
+fn allocator_mode_from_env() -> Result<AllocatorMode> {
+    match std::env::var_os("TENFERRO_HIP_ALLOCATOR") {
+        None => Ok(AllocatorMode::Auto),
+        Some(raw) => match raw.to_str().map(str::trim) {
+            Some("") => Ok(AllocatorMode::Auto),
+            Some(v) if v.eq_ignore_ascii_case("auto") => Ok(AllocatorMode::Auto),
+            Some(v) if v.eq_ignore_ascii_case("vmm") => Ok(AllocatorMode::Vmm),
+            Some(v) if v.eq_ignore_ascii_case("fallback") => Ok(AllocatorMode::Fallback),
+            _ => Err(Error::invalid(format!(
+                "invalid TENFERRO_HIP_ALLOCATOR value {raw:?}; accepted values are vmm, fallback, auto"
+            ))),
+        },
     }
 }
 

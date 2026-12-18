@@ -69,6 +69,12 @@ pub enum Error {
         /// What is missing.
         detail: String,
     },
+    /// The requested allocation could not be satisfied even after releasing the cache.
+    #[error("out of memory allocating {bytes} bytes")]
+    OutOfMemory {
+        /// Requested bytes.
+        bytes: usize,
+    },
     /// A HIP call returned an error.
     #[error("{call} failed: {name} ({code})")]
     Hip {

@@ -122,6 +122,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "t4a-caching-core"
+version = "0.1.0"
+
+[[package]]
 name = "t4a-cuda-kernels"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -132,6 +136,7 @@ name = "t4a-cuda-runtime"
 version = "0.1.2"
 dependencies = [
  "cudarc",
+ "t4a-caching-core",
  "thiserror",
 ]
 
@@ -151,6 +156,7 @@ version = "0.1.0"
 dependencies = [
  "cudarc",
  "libc",
+ "t4a-caching-core",
  "t4a-hip-sys",
  "thiserror",
 ]

@@ -262,6 +262,17 @@ impl Library {
         // the caller guarantees it matches the symbol's signature.
         Ok(unsafe { std::mem::transmute_copy::<*mut c_void, F>(&address) })
     }
+
+    /// Resolve `name` when the opened library exports it, for optional capability tables.
+    ///
+    /// # Safety
+    ///
+    /// `F` must be an `unsafe extern "C" fn` type matching the symbol's real C
+    /// signature.
+    pub(crate) unsafe fn optional_function<F: Copy>(&self, name: &'static [u8]) -> Option<F> {
+        // SAFETY: the caller guarantees `F` matches the symbol's C signature.
+        unsafe { self.function::<F>(name) }.ok()
+    }
 }
 
 /// Whether a candidate that failed to load is nevertheless there.

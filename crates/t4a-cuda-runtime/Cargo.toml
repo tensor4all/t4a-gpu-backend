@@ -25,6 +25,7 @@ cudarc = { version = "=0.19.10", default-features = false, features = [
     "dynamic-loading",
     "cuda-12080",
 ] }
+t4a-caching-core = { path = "../t4a-caching-core", version = "=0.1.0" }
 thiserror = "2"
 
 # Only for the fault-injection integration test, which must provoke a real

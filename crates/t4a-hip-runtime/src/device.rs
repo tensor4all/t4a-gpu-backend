@@ -28,8 +28,7 @@ pub struct DeviceInfo {
     /// `totalGlobalMem` in bytes. On an integrated GPU this depends on BIOS and kernel
     /// settings, so it is reported, never assumed.
     pub total_global_mem: u64,
-    /// Whether the device supports stream-ordered memory pools, which this runtime
-    /// requires.
+    /// Whether the device supports stream-ordered memory pools (`hipMemPool` APIs).
     pub memory_pools: bool,
     /// `hipRuntimeGetVersion`.
     pub runtime_version: i32,

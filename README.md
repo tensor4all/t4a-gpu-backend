@@ -69,7 +69,7 @@ abstraction or kernel language is not a prerequisite.
 
 ## Layout and releases
 
-The workspace members are `crates/t4a-cuda-runtime/` (published on crates.io as [`t4a-cuda-runtime`](https://crates.io/crates/t4a-cuda-runtime)) and, for the Apple GPU runtime, [crates/t4a-metal-sys](crates/t4a-metal-sys/README.md) and [crates/t4a-metal-runtime](crates/t4a-metal-runtime/README.md), and, for the AMD GPU runtime, [crates/t4a-hip-sys](crates/t4a-hip-sys/README.md) and [crates/t4a-hip-runtime](crates/t4a-hip-runtime/README.md); none of these four is published. Placeholder crates for future platforms are unnecessary.
+The workspace members are `crates/t4a-cuda-runtime/` (published on crates.io as [`t4a-cuda-runtime`](https://crates.io/crates/t4a-cuda-runtime)) and, for the Apple GPU runtime, [crates/t4a-metal-sys](crates/t4a-metal-sys/README.md) and [crates/t4a-metal-runtime](crates/t4a-metal-runtime/README.md), and, for the AMD GPU runtime, [crates/t4a-hip-sys](crates/t4a-hip-sys/README.md) and [crates/t4a-hip-runtime](crates/t4a-hip-runtime/README.md); none of these four is published. [crates/t4a-caching-core](crates/t4a-caching-core/README.md) holds the caching-allocator block policy shared by the CUDA and HIP runtimes; it is not published yet, and `t4a-cuda-runtime` now depends on it, so it has to be published before the next `t4a-cuda-runtime` release. Placeholder crates for future platforms are unnecessary.
 
 ## Validation and adoption
 

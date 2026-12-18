@@ -10,12 +10,64 @@ integrated, `totalGlobalMem` 34,359,738,368 bytes), ROCm 7.2.4 packages
 (`hipRuntimeGetVersion` 70253211, rocBLAS `5.2.0.dabb6df2b9`), `rustc 1.100.0`,
 `HSA_OVERRIDE_GFX_VERSION` unset.
 
+## HIP caching allocator (#3030 PR 3)
+
+`t4a-hip-runtime` now backs every `Buffer` and raw-scope workspace allocation with
+`CachingAllocator`. The block policy is the same as `t4a-cuda-runtime`'s: 512 B rounding,
+small/large pools (<= 1 MiB vs larger), best-fit per `(stream, pool)`, split on
+allocation, coalesce on free, foreign-stream retirement with events, and a
+release-cache-then-retry-once OOM path.
+
+- **VMM path (ROCm 7+, `hipDeviceAttributeVirtualMemoryManagementSupported == 1`).** One
+  virtual range per (stream, pool) is reserved with `hipMemAddressReserve`; physical
+  memory is created/mapped on demand with `hipMemCreate`/`hipMemMap` in whole multiples
+  of `hipMemGetAllocationGranularity` (4 KiB on gfx1150/gfx1151), and `hipMemSetAccess`
+  is applied over the whole contiguous mapped run. Failed unmap/release/access paths
+  keep the block quarantined or track pending handles until cache release retries them. ROCm rejects an isolated adjacent
+  `hipMemSetAccess` in some load orders on ROCm 7.2.1, hence the combined span. Idle
+  mapped ranges are unmapped/released only on cache release (OOM retry or `trim_pool`).
+- **Fallback path.** Without VMM symbols/attribute the allocator uses synchronous
+  `hipMalloc`/`hipFree` with the same block policy and accounting; idle backing
+  allocations are freed whole on cache release or OOM retry. `Runtime::open_with_mode`
+  and `TENFERRO_HIP_ALLOCATOR=fallback` force it on a VMM-capable device for testing.
+- **Selection.** `TENFERRO_HIP_ALLOCATOR` accepts `auto` (default: VMM when available,
+  else fallback), `vmm` (require VMM), or `fallback`. "Available" means the VMM symbols
+  are exported, `hipDeviceGetAttribute(VirtualMemoryManagementSupported)` answers `1`, and
+  `hipMemGetAllocationGranularity` answers a non-zero size. A capability reported as
+  unsupported (attribute `hipErrorNotSupported`/`hipErrorInvalidValue` or `0`, granularity
+  `hipErrorNotSupported` or `0`) means no VMM: `auto` falls back, `vmm` returns
+  `Error::Unsupported`. Any other error from either query is returned in both modes;
+  `fallback` runs neither query. Single-stream runtimes use a
+  private allocator; `Runtime::open_with_allocator` shares one allocator across streams
+  so `record_stream` + events govern cross-stream reuse.
+- **Shared policy.** Block bookkeeping, best fit, split/coalesce, stream retirement and the
+  release-then-retry-once `malloc` loop are `t4a-caching-core`, shared with
+  `t4a-cuda-runtime`'s allocator; this crate keeps the HIP driver calls and the two segment
+  models. Unlike the CUDA port, a block whose foreign-stream event could not be recorded
+  keeps its unrecorded streams and the record is retried at the next `malloc` and cache
+  release.
+- **Teardown.** A segment is dropped from the allocator's records only after the driver
+  accepted every teardown step (`hipMemUnmap`, `hipMemRelease`, `hipMemAddressFree`, or
+  `hipFree`); one that fails part-way is kept, still counted in `reserved_bytes` and
+  `segments`, and retried on each cache release and at drop. Dropping the allocator
+  releases the idle cache, then returns every remaining segment, including those holding
+  outstanding raw `CachingAllocator::malloc` allocations, after synchronising each segment's
+  stream and every foreign stream recorded on its blocks; those pointers are invalid
+  afterwards. A segment whose foreign stream cannot be synchronised is leaked rather than
+  freed under running work.
+- **Accounting and OOM.** `CachingAllocatorStats` reports allocated, active, reserved,
+  segments, retries, OOMs and map/unmap counts; `Runtime::pool_stats` exposes
+  `allocated_bytes` as used and `reserved_bytes` as reserved. `trim_pool(keep_bytes)`
+  keeps the cache when reserved bytes are at or below `keep_bytes`, otherwise releases
+  all wholly idle ranges/backing allocations while keeping live blocks mapped.
+
 ## 1. Boundary
 
 | Crate | Role | Depends on |
 | --- | --- | --- |
 | `t4a-hip-sys` | run-time loaded `libamdhip64`, `librocblas`, `librocsolver` function tables and the C types they pass; the load-time rules in §3 | `libc` (Linux), `thiserror` |
-| `t4a-hip-runtime` | one stream, one explicit `hipMemPool`, stream-ordered buffers, blocking copies, pointer classification, a raw vendor scope | `t4a-hip-sys`, `thiserror` |
+| `t4a-caching-core` | the backend-neutral caching-allocator block policy shared with `t4a-cuda-runtime` | none |
+| `t4a-hip-runtime` | one stream, one coalescing caching allocator (HIP VMM with driver granularity, synchronous fallback), stream-ordered buffers, blocking copies, pointer classification, a raw vendor scope | `t4a-hip-sys`, `t4a-caching-core`, `thiserror` |
 | test target of `t4a-hip-runtime` | the `Rocblas` seam (`tests/support/rocblas_seam.rs`), the mirror of tenferro-gpu's `Cublas` + `GemmRequest` | the two crates |
 
 The seam is test code on purpose. On CUDA the vendor adapter lives in the consumer
@@ -35,14 +87,16 @@ evo2 is the one that runs on a hosted runner.
 
 ## 2. Ownership
 
-- **One stream, one pool per `Runtime`.** `Runtime::open` checks
-  `hipDeviceAttributeMemoryPoolsSupported` (1 on gfx1151) and creates a non-blocking
-  stream and a `hipMemPoolCreate` pool for the device. Two runtimes on one ordinal have
-  different streams, pools and domain ids (`a_foreign_runtime_or_its_buffers_are_refused`).
-- **Buffers** come from `hipMallocFromPoolAsync` on the runtime's stream. The last drop
-  of a `Buffer` queues `hipFreeAsync` on the same stream, so it is ordered after every
-  use submitted through that runtime, vendor calls included. Each buffer holds the
-  domain alive; the domain destroys pool and stream only after the last buffer.
+- **One stream, one caching allocator per `Runtime` (or one shared allocator).**
+  `Runtime::open` creates a non-blocking stream and a `CachingAllocator` for the device
+  (shared through `Runtime::open_with_allocator` when several streams share it). Two
+  runtimes on one ordinal have different streams and domain ids
+  (`a_foreign_runtime_or_its_buffers_are_refused`).
+- **Buffers** come from `CachingAllocator::malloc` on the runtime's stream. The last
+  drop returns the block to the allocator, reusable on the stream in queue order (or
+  after events recorded for foreign streams complete). Each buffer holds the domain
+  alive; the domain drains its stream, closes/tris the allocator and destroys the stream
+  only after the last buffer.
 - **Copies** are blocking in stage 1 (`hipMemcpyAsync` + `hipStreamSynchronize`), so a
   caller's host slice is never read after `upload` returns. Pinned staging, completion
   handles and cross-runtime copies are not here.
