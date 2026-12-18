@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use super::*;
+use t4a_caching_core::SMALL;
 
 const KIB: usize = 1024;
 const MIB: usize = 1024 * 1024;
@@ -200,10 +201,10 @@ fn fallback(total: usize, cap: usize) -> (CachingAllocator, FakeDriver) {
 
 fn free_blocks(a: &CachingAllocator, pool: usize) -> Vec<(u64, usize)> {
     let state = a.lock();
-    let mut v: Vec<_> = state.pools[pool]
+    let mut v: Vec<_> = state.core.pools[pool]
         .blocks
         .values()
-        .map(|&id| (state.b(id).ptr, state.b(id).size))
+        .map(|&id| (state.core.b(id).ptr, state.core.b(id).size))
         .collect();
     v.sort_unstable();
     v

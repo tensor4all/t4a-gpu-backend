@@ -1,10 +1,11 @@
-//! A coalescing caching allocator for HIP built on the same block policy as
+//! A coalescing caching allocator for HIP on the block policy it shares with
 //! `t4a-cuda-runtime::CachingAllocator`.
 //!
-//! Provenance: adapted from `crates/t4a-cuda-runtime/src/caching.rs` in this same
-//! repository, which is a port of PyTorch's `c10/cuda/CUDACachingAllocator.cpp` at
-//! pytorch@0f642aa7b59127879b8ec612467f99f7a4bb91aa; both are distributed under this
-//! repository's MIT OR Apache-2.0 license (upstream PyTorch notice applies).
+//! The policy itself (block bookkeeping, best fit, split/coalesce, stream retirement and the
+//! release-cache-then-retry-once `malloc` loop) is `t4a-caching-core`, a port of PyTorch's
+//! `c10/cuda/CUDACachingAllocator.cpp` at pytorch@0f642aa7b59127879b8ec612467f99f7a4bb91aa
+//! (MIT OR Apache-2.0 here; upstream PyTorch notice applies). This module keeps what is
+//! HIP's: the driver calls, VMM capability selection, and the two segment models below.
 //!
 //! With HIP virtual memory management (ROCm 7+), one virtual range per
 //! (stream, pool) is reserved and physical memory is mapped on demand in units of
@@ -15,31 +16,32 @@
 //! Without VMM support the allocator falls back to synchronous `hipMalloc`/`hipFree`
 //! backing with the same block policy, stream retirement, accounting, and
 //! release-idle-then-retry behaviour. Only whole idle backing allocations are freed.
+//!
+//! A segment whose teardown fails part-way keeps every record a retry needs (mappings,
+//! unreleased handles, the reserved range or the `hipMalloc` pointer) and is retried on each
+//! cache release and at drop. Dropping the allocator returns every segment to the driver,
+//! including those holding outstanding raw allocations from [`CachingAllocator::malloc`]:
+//! after the streams that used them are synchronised, those pointers become invalid.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
+
+use t4a_caching_core::{Backend, BlockCore, BlockId, SegmentId};
 
 use t4a_hip_sys::{
     HipEvent, HipMemGenericAllocationHandle, HipStream, HipTable, MemAccessDesc, MemAllocationProp,
     HIP_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, HIP_ERROR_NOT_READY,
-    HIP_ERROR_OUT_OF_MEMORY, HIP_EVENT_DISABLE_TIMING, HIP_MEM_ACCESS_FLAGS_PROT_READ_WRITE,
-    HIP_MEM_ALLOCATION_GRANULARITY_MINIMUM,
+    HIP_ERROR_NOT_SUPPORTED, HIP_ERROR_OUT_OF_MEMORY, HIP_EVENT_DISABLE_TIMING,
+    HIP_MEM_ACCESS_FLAGS_PROT_READ_WRITE, HIP_MEM_ALLOCATION_GRANULARITY_MINIMUM,
 };
 
 use crate::device::check;
 use crate::error::{Error, Result};
 
 /// All sizes are rounded to at least 512 bytes.
-pub const K_MIN_BLOCK_SIZE: usize = 512;
+pub const K_MIN_BLOCK_SIZE: usize = t4a_caching_core::K_MIN_BLOCK_SIZE;
 /// Largest "small" allocation is 1 MiB.
-pub const K_SMALL_SIZE: usize = 1_048_576;
-
-static REGISTRATION_COUNTER_GLOBAL: AtomicI64 = AtomicI64::new(-1);
-
-fn next_registration_counter() -> i64 {
-    REGISTRATION_COUNTER_GLOBAL.fetch_add(1, Ordering::Relaxed) + 1
-}
+pub const K_SMALL_SIZE: usize = t4a_caching_core::K_SMALL_SIZE;
 
 /// Counters of one caching allocator.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -106,6 +108,148 @@ pub(crate) trait Driver: Send {
     fn event_destroy(&mut self, event: u64);
 }
 
+/// `hipErrorInvalidValue`: what a runtime that predates an attribute returns for it.
+const HIP_ERROR_INVALID_VALUE: i32 = 1;
+
+/// Outcome of one VMM capability query that did not fail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Capability<T> {
+    /// The query answered.
+    Supported(T),
+    /// The runtime or device reports the capability itself as unsupported (why).
+    Unsupported(String),
+}
+
+/// The capability queries [`select_backing`] runs. Tests substitute a host model.
+pub(crate) trait VmmProbe {
+    /// Whether the runtime exports every VMM entry point the allocator calls.
+    fn has_vmm_symbols(&self) -> bool;
+    /// `hipDeviceGetAttribute(hipDeviceAttributeVirtualMemoryManagementSupported)`.
+    fn vmm_attribute(&mut self) -> Result<Capability<bool>>;
+    /// `hipMemGetAllocationGranularity(MINIMUM)` for pinned device memory.
+    fn granularity(&mut self) -> Result<Capability<usize>>;
+}
+
+/// Why VMM cannot be used, or its granularity. Real driver errors are returned as `Err`.
+fn probe_vmm(probe: &mut dyn VmmProbe) -> Result<std::result::Result<usize, String>> {
+    if !probe.has_vmm_symbols() {
+        return Ok(Err("the HIP runtime lacks the VMM entry points".to_string()));
+    }
+    match probe.vmm_attribute()? {
+        Capability::Unsupported(why) => return Ok(Err(why)),
+        Capability::Supported(false) => {
+            return Ok(Err("the device reports no VMM support".to_string()))
+        }
+        Capability::Supported(true) => {}
+    }
+    match probe.granularity()? {
+        Capability::Unsupported(why) => Ok(Err(why)),
+        Capability::Supported(0) => {
+            Ok(Err("hipMemGetAllocationGranularity returned 0".to_string()))
+        }
+        Capability::Supported(granularity) => Ok(Ok(granularity)),
+    }
+}
+
+/// Resolve `mode` to a backing: `Some(granularity)` for VMM, `None` for the synchronous
+/// fallback.
+///
+/// [`AllocatorMode::Fallback`] runs no query. Otherwise a capability reported as unsupported
+/// (missing symbols, the attribute unknown or answered `0`, the granularity query answering
+/// `hipErrorNotSupported` or `0`) means "no VMM": [`AllocatorMode::Auto`] falls back and
+/// [`AllocatorMode::Vmm`] returns [`Error::Unsupported`]. Any other driver error is returned
+/// in both modes: a broken driver is never mistaken for a device without VMM.
+pub(crate) fn select_backing(
+    mode: AllocatorMode,
+    probe: &mut dyn VmmProbe,
+    device: &str,
+) -> Result<Option<usize>> {
+    if mode == AllocatorMode::Fallback {
+        return Ok(None);
+    }
+    match probe_vmm(probe)? {
+        Ok(granularity) => Ok(Some(granularity)),
+        Err(why) if mode == AllocatorMode::Vmm => Err(Error::Unsupported {
+            detail: format!("HIP device {device} cannot use VMM: {why}"),
+        }),
+        Err(_) => Ok(None),
+    }
+}
+
+/// [`VmmProbe`] over the loaded HIP runtime, for a device made current by the caller.
+struct HipProbe {
+    hip: &'static HipTable,
+    ordinal: i32,
+}
+
+impl VmmProbe for HipProbe {
+    fn has_vmm_symbols(&self) -> bool {
+        let hip = self.hip;
+        hip.mem_address_reserve.is_some()
+            && hip.mem_address_free.is_some()
+            && hip.mem_create.is_some()
+            && hip.mem_release.is_some()
+            && hip.mem_map.is_some()
+            && hip.mem_unmap.is_some()
+            && hip.mem_set_access.is_some()
+            && hip.mem_get_allocation_granularity.is_some()
+    }
+
+    fn vmm_attribute(&mut self) -> Result<Capability<bool>> {
+        let mut supported = 0i32;
+        // SAFETY: `device_get_attribute` is `hipDeviceGetAttribute` from the loaded HIP
+        // runtime (signature `(int*, hipDeviceAttribute_t, int)`). `&mut supported` is a
+        // valid, aligned, writable `i32` that outlives the call and is the only output the
+        // runtime writes; the attribute is a plain enum value and `self.ordinal` was
+        // validated by `device_info` and made current by `hipSetDevice` before the probe was
+        // built.
+        let code = unsafe {
+            (self.hip.device_get_attribute)(
+                &mut supported,
+                HIP_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED,
+                self.ordinal,
+            )
+        };
+        if code == HIP_ERROR_NOT_SUPPORTED || code == HIP_ERROR_INVALID_VALUE {
+            let error =
+                check(self.hip, "hipDeviceGetAttribute(VMM)", code).expect_err("non-success code");
+            return Ok(Capability::Unsupported(error.to_string()));
+        }
+        check(self.hip, "hipDeviceGetAttribute(VMM)", code)?;
+        Ok(Capability::Supported(supported != 0))
+    }
+
+    fn granularity(&mut self) -> Result<Capability<usize>> {
+        let f = self
+            .hip
+            .mem_get_allocation_granularity
+            .ok_or_else(|| Error::invalid("granularity queried without VMM symbols"))?;
+        let prop = MemAllocationProp::device(self.ordinal);
+        let mut g: usize = 0;
+        // SAFETY: `f` is `hipMemGetAllocationGranularity` resolved from the loaded HIP
+        // runtime (`(size_t*, const hipMemAllocationProp*, hipMemAllocationGranularity_flags)`).
+        // `&mut g` is a valid, aligned, writable `usize` (= `size_t`) that outlives the call
+        // and is the only output. `prop` is a fully initialised `#[repr(C)]`
+        // `MemAllocationProp` (layout asserted in t4a-hip-sys) living on this stack frame for
+        // the whole call; the runtime only reads it. The device named in `prop` is the
+        // validated, current ordinal.
+        let code = unsafe {
+            f(
+                &mut g,
+                &prop as *const MemAllocationProp,
+                HIP_MEM_ALLOCATION_GRANULARITY_MINIMUM,
+            )
+        };
+        if code == HIP_ERROR_NOT_SUPPORTED {
+            let error = check(self.hip, "hipMemGetAllocationGranularity", code)
+                .expect_err("non-success code");
+            return Ok(Capability::Unsupported(error.to_string()));
+        }
+        check(self.hip, "hipMemGetAllocationGranularity", code)?;
+        Ok(Capability::Supported(g))
+    }
+}
+
 struct HipDriver {
     hip: &'static HipTable,
     ordinal: i32,
@@ -122,70 +266,15 @@ impl HipDriver {
         check(hip, "hipSetDevice", unsafe {
             (hip.set_device)(ordinal_i32)
         })?;
-        let mut supported = 0i32;
-        // SAFETY: `device_get_attribute` is `hipDeviceGetAttribute` from the loaded HIP
-        // runtime (signature `(int*, hipDeviceAttribute_t, int)`). `&mut supported` is a
-        // valid, aligned, writable `i32` that outlives the call and is the only output the
-        // runtime writes; the attribute is a plain enum value and `ordinal_i32` was
-        // validated by `device_info` above and made current by `hipSetDevice`.
-        let attr = check(hip, "hipDeviceGetAttribute", unsafe {
-            (hip.device_get_attribute)(
-                &mut supported,
-                HIP_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED,
-                ordinal_i32,
-            )
-        });
-        let symbols = hip.mem_address_reserve.is_some()
-            && hip.mem_address_free.is_some()
-            && hip.mem_create.is_some()
-            && hip.mem_release.is_some()
-            && hip.mem_map.is_some()
-            && hip.mem_unmap.is_some()
-            && hip.mem_set_access.is_some()
-            && hip.mem_get_allocation_granularity.is_some();
-        let vmm_ok = attr.is_ok() && supported != 0 && symbols;
-        let backing = match mode {
-            AllocatorMode::Vmm if !vmm_ok => {
-                return Err(Error::Unsupported {
-                    detail: format!(
-                        "HIP device {ordinal} ({}) does not support VMM or lacks VMM symbols",
-                        info.gcn_arch_name
-                    ),
-                });
-            }
-            AllocatorMode::Vmm => AllocatorBacking::Vmm,
-            AllocatorMode::Auto if vmm_ok => AllocatorBacking::Vmm,
-            AllocatorMode::Auto | AllocatorMode::Fallback => AllocatorBacking::Fallback,
+        let mut probe = HipProbe {
+            hip,
+            ordinal: ordinal_i32,
         };
-        let granularity = if backing == AllocatorBacking::Vmm {
-            let prop = MemAllocationProp::device(ordinal_i32);
-            let mut g: usize = 0;
-            let f = hip
-                .mem_get_allocation_granularity
-                .expect("VMM symbols checked above");
-            // SAFETY: `f` is `hipMemGetAllocationGranularity` resolved from the loaded HIP
-            // runtime (`(size_t*, const hipMemAllocationProp*, hipMemAllocationGranularity_flags)`).
-            // `&mut g` is a valid, aligned, writable `usize` (= `size_t`) that outlives the
-            // call and is the only output. `prop` is a fully initialised `#[repr(C)]`
-            // `MemAllocationProp` (layout asserted in t4a-hip-sys) living on this stack
-            // frame for the whole call; the runtime only reads it. The device named in
-            // `prop` is the validated, current ordinal.
-            check(hip, "hipMemGetAllocationGranularity", unsafe {
-                f(
-                    &mut g,
-                    &prop as *const MemAllocationProp,
-                    HIP_MEM_ALLOCATION_GRANULARITY_MINIMUM,
-                )
-            })?;
-            if g == 0 {
-                return Err(Error::Unsupported {
-                    detail: "hipMemGetAllocationGranularity returned 0".to_string(),
-                });
-            }
-            Some(g)
-        } else {
-            None
-        };
+        let granularity = select_backing(
+            mode,
+            &mut probe,
+            &format!("{ordinal} ({})", info.gcn_arch_name),
+        )?;
         Ok(Self {
             hip,
             ordinal: ordinal_i32,
@@ -352,61 +441,24 @@ impl Driver for HipDriver {
     }
 }
 
-type BlockId = u64;
-type SegmentId = u64;
-const SMALL: usize = 0;
-const LARGE: usize = 1;
-type SizeKey = (u64, usize, i64, u64);
-type AddrKey = (u64, u64);
-
-#[derive(Default)]
-struct BlockPool {
-    blocks: BTreeMap<SizeKey, BlockId>,
-    unmapped: BTreeMap<AddrKey, BlockId>,
-}
-
-struct Block {
-    stream: u64,
-    stream_uses: BTreeSet<u64>,
-    registration_counter: i64,
-    size: usize,
-    pool: usize,
-    ptr: u64,
-    allocated: bool,
-    mapped: bool,
-    quarantined: bool,
-    prev: Option<BlockId>,
-    next: Option<BlockId>,
-    event_count: usize,
-    segment: SegmentId,
-}
-
-impl Block {
-    fn new(stream: u64, size: usize, pool: usize, ptr: u64, segment: SegmentId) -> Self {
-        Self {
-            stream,
-            stream_uses: BTreeSet::new(),
-            registration_counter: -1,
-            size,
-            pool,
-            ptr,
-            allocated: false,
-            mapped: true,
-            quarantined: false,
-            prev: None,
-            next: None,
-            event_count: 0,
-            segment,
-        }
+// The event calls go through the shared block policy; the trait is implemented for the trait
+// object so `Driver` keeps one method set and the fake driver of the tests stays unchanged.
+impl t4a_caching_core::Events for dyn Driver {
+    type Error = Error;
+    fn event_create(&mut self) -> Result<u64> {
+        Driver::event_create(self)
     }
-    fn is_split(&self) -> bool {
-        self.prev.is_some() || self.next.is_some()
+    fn event_record(&mut self, event: u64, stream: u64) -> Result<()> {
+        Driver::event_record(self, event, stream)
     }
-    fn size_key(&self) -> SizeKey {
-        (self.stream, self.size, self.registration_counter, self.ptr)
+    fn event_query(&mut self, event: u64) -> Result<bool> {
+        Driver::event_query(self, event)
     }
-    fn addr_key(&self) -> AddrKey {
-        (self.stream, self.ptr)
+    fn event_synchronize(&mut self, event: u64) -> Result<()> {
+        Driver::event_synchronize(self, event)
+    }
+    fn event_destroy(&mut self, event: u64) {
+        Driver::event_destroy(self, event)
     }
 }
 
@@ -430,6 +482,10 @@ struct Segment {
     size: usize,
     granularity: usize,
     backing: Backing,
+    /// The owning stream was synchronised by a teardown attempt. A segment being torn down
+    /// has no live block, so no work can reach it afterwards, and a retried teardown does not
+    /// need the stream (which may be destroyed by then).
+    drained: bool,
 }
 
 impl Segment {
@@ -447,6 +503,7 @@ impl Segment {
                 mappings: BTreeMap::new(),
                 pending_releases: Vec::new(),
             },
+            drained: false,
         })
     }
 
@@ -460,6 +517,7 @@ impl Segment {
             size,
             granularity: K_MIN_BLOCK_SIZE,
             backing: Backing::Fallback,
+            drained: false,
         }))
     }
 
@@ -475,12 +533,8 @@ impl Segment {
             return Ok(());
         };
         while let Some(&handle) = pending_releases.last() {
-            match driver.mem_release(handle) {
-                Ok(()) => {
-                    pending_releases.pop();
-                }
-                Err(error) => return Err(error),
-            }
+            driver.mem_release(handle)?;
+            pending_releases.pop();
         }
         Ok(())
     }
@@ -492,7 +546,17 @@ impl Segment {
         }
     }
 
-    /// Map at least `size` bytes (rounded up to granularity, capped by `limit`).
+    /// Bytes currently mapped (VMM) and the number of mappings.
+    fn mapped(&self) -> (usize, usize) {
+        match &self.backing {
+            Backing::Vmm { mappings, .. } => {
+                (mappings.values().map(|m| m.size).sum(), mappings.len())
+            }
+            Backing::Fallback => (0, 0),
+        }
+    }
+
+    /// Map at least `size` bytes (rounded up to granularity) at `ptr`.
     /// Returns `Ok(0)` when the driver reports out of memory.
     fn map(&mut self, driver: &mut dyn Driver, ptr: u64, size: usize) -> Result<usize> {
         let Backing::Vmm {
@@ -600,23 +664,30 @@ impl Segment {
         }
     }
 
-    fn destroy(mut self, driver: &mut dyn Driver) -> Result<()> {
-        driver.stream_synchronize(self.stream)?;
+    /// Return the whole segment to the driver. Retryable: each step drops its record only
+    /// after the driver call succeeded, so a failed `hipMemUnmap`, `hipMemRelease`,
+    /// `hipMemAddressFree` or `hipFree` leaves exactly the state a later attempt needs.
+    fn destroy(&mut self, driver: &mut dyn Driver) -> Result<()> {
+        if !self.drained {
+            driver.stream_synchronize(self.stream)?;
+            self.drained = true;
+        }
         match &mut self.backing {
             Backing::Vmm {
                 mappings,
                 pending_releases,
             } => {
-                let entries: Vec<(u64, Mapping)> = mappings.iter().map(|(&p, &m)| (p, m)).collect();
-                mappings.clear();
-                for (ptr, m) in entries {
+                let live: Vec<(u64, Mapping)> = mappings.iter().map(|(&p, &m)| (p, m)).collect();
+                for (ptr, m) in live {
                     driver.mem_unmap(ptr, m.size)?;
+                    mappings.remove(&ptr);
                     if driver.mem_release(m.handle).is_err() {
                         pending_releases.push(m.handle);
                     }
                 }
-                while let Some(handle) = pending_releases.pop() {
+                while let Some(&handle) = pending_releases.last() {
                     driver.mem_release(handle)?;
+                    pending_releases.pop();
                 }
                 driver.address_free(self.ptr, self.size)
             }
@@ -625,277 +696,151 @@ impl Segment {
     }
 }
 
-struct AllocParams {
-    stream: u64,
-    size: usize,
-    pool: usize,
-    block: Option<BlockId>,
-}
-
-struct State {
+/// The HIP side of the allocator: the driver, the live segments and the segments whose
+/// teardown failed and is retried (`retiring`).
+struct Segments {
     driver: Box<dyn Driver>,
     vmm_granularity: Option<usize>,
-    blocks: HashMap<BlockId, Block>,
-    next_block: BlockId,
-    pools: [BlockPool; 2],
     segments: HashMap<SegmentId, Segment>,
     next_segment: SegmentId,
-    allocated_blocks: HashMap<u64, BlockId>,
-    events: BTreeMap<u64, VecDeque<(u64, BlockId)>>,
-    event_pool: Vec<u64>,
-    stats: CachingAllocatorStats,
+    /// Segments without blocks whose teardown failed part-way. They keep every record a
+    /// retry needs and are retried on each cache release and at drop; their backing still
+    /// counts in `reserved_bytes` and `segments` until it is returned.
+    retiring: Vec<Segment>,
 }
 
-impl State {
-    fn new(driver: Box<dyn Driver>) -> Self {
-        let vmm_granularity = driver.vmm_granularity();
-        Self {
-            driver,
-            vmm_granularity,
-            blocks: HashMap::new(),
-            next_block: 1,
-            pools: [BlockPool::default(), BlockPool::default()],
-            segments: HashMap::new(),
-            next_segment: 1,
-            allocated_blocks: HashMap::new(),
-            events: BTreeMap::new(),
-            event_pool: Vec::new(),
-            stats: CachingAllocatorStats::default(),
-        }
-    }
-    fn b(&self, id: BlockId) -> &Block {
-        &self.blocks[&id]
-    }
-    fn bm(&mut self, id: BlockId) -> &mut Block {
-        self.blocks.get_mut(&id).expect("live block")
-    }
-    fn new_block(&mut self, block: Block) -> BlockId {
-        let id = self.next_block;
-        self.next_block += 1;
-        self.blocks.insert(id, block);
-        id
-    }
-    fn insert_into_blocks(&mut self, id: BlockId) {
-        let (pool, key) = {
-            let b = self.b(id);
-            (b.pool, b.size_key())
-        };
-        assert!(self.pools[pool].blocks.insert(key, id).is_none());
-    }
-    fn erase_from_blocks(&mut self, id: BlockId) -> bool {
-        let (pool, key) = {
-            let b = self.b(id);
-            (b.pool, b.size_key())
-        };
-        self.pools[pool].blocks.remove(&key).is_some()
-    }
-    fn insert_unmapped(&mut self, id: BlockId) {
-        let (pool, key) = {
-            let b = self.b(id);
-            (b.pool, b.addr_key())
-        };
-        self.pools[pool].unmapped.insert(key, id);
-    }
-    fn erase_unmapped(&mut self, id: BlockId) -> bool {
-        let (pool, key) = {
-            let b = self.b(id);
-            (b.pool, b.addr_key())
-        };
-        self.pools[pool].unmapped.remove(&key).is_some()
-    }
-    fn splice(&mut self, id: BlockId, before: Option<BlockId>, after: Option<BlockId>) {
-        if let Some(before) = before {
-            assert_eq!(self.b(before).next, after);
-            self.bm(before).next = Some(id);
-        }
-        self.bm(id).prev = before;
-        if let Some(after) = after {
-            assert_eq!(self.b(after).prev, before);
-            self.bm(after).prev = Some(id);
-        }
-        self.bm(id).next = after;
-    }
-    fn round_size(size: usize) -> Option<usize> {
-        if size < K_MIN_BLOCK_SIZE {
-            Some(K_MIN_BLOCK_SIZE)
-        } else {
-            size.div_ceil(K_MIN_BLOCK_SIZE)
-                .checked_mul(K_MIN_BLOCK_SIZE)
-        }
-    }
-    fn get_pool(size: usize) -> usize {
-        if size <= K_SMALL_SIZE {
-            SMALL
-        } else {
-            LARGE
-        }
-    }
-    fn should_split(&self, block: BlockId, size: usize) -> bool {
-        self.b(block).size - size >= K_MIN_BLOCK_SIZE
+impl Backend for Segments {
+    type Error = Error;
+    type Events = dyn Driver;
+
+    fn events(&mut self) -> &mut (dyn Driver + 'static) {
+        self.driver.as_mut()
     }
 
-    fn malloc(&mut self, orig_size: usize, stream: u64) -> Result<u64> {
-        self.retry_pending_frees()?;
-        self.process_events()?;
-        let Some(size) = Self::round_size(orig_size) else {
-            self.stats.num_ooms += 1;
-            return Err(Error::OutOfMemory { bytes: orig_size });
+    fn try_allocate(
+        &mut self,
+        core: &mut BlockCore,
+        stream: u64,
+        pool: usize,
+        size: usize,
+    ) -> Result<Option<BlockId>> {
+        let Some(mut candidate) = self.find_expandable_block(core, stream, pool, size)? else {
+            return Ok(None);
         };
-        let pool = Self::get_pool(size);
-        let mut params = AllocParams {
-            stream,
-            size,
-            pool,
-            block: None,
-        };
-        let mut found = self.get_free_block(&mut params);
-        if !found {
-            found = self.alloc_block(&mut params, false)?;
-            if !found {
-                self.release_cached_blocks()?;
-                found = self.alloc_block(&mut params, true)?;
-            }
-        }
-        if !found {
-            self.stats.num_ooms += 1;
-            return Err(Error::OutOfMemory { bytes: orig_size });
-        }
-        let block = params.block.expect("found");
-        let split = self.should_split(block, params.size);
-        let block = self.alloc_found_block(&params, split);
-        let ptr = self.b(block).ptr;
-        self.allocated_blocks.insert(ptr, block);
-        Ok(ptr)
-    }
-
-    fn alloc_found_block(&mut self, params: &AllocParams, split_remainder: bool) -> BlockId {
-        let size = params.size;
-        let mut block = params.block.expect("found");
-        if split_remainder {
-            let remaining = block;
-            let (ptr, segment, registration_counter, prev) = {
-                let r = self.b(remaining);
-                (r.ptr, r.segment, r.registration_counter, r.prev)
-            };
-            let mut new = Block::new(params.stream, size, params.pool, ptr, segment);
-            new.registration_counter = registration_counter;
-            new.prev = prev;
-            new.next = Some(remaining);
-            block = self.new_block(new);
-            if let Some(prev) = prev {
-                self.bm(prev).next = Some(block);
-            }
-            let r = self.bm(remaining);
-            r.prev = Some(block);
-            r.ptr += size as u64;
-            r.size -= size;
-            self.insert_into_blocks(remaining);
-        }
-        let b = self.bm(block);
-        b.allocated = true;
-        let block_size = b.size as u64;
-        self.stats.allocated_bytes += block_size;
-        self.stats.active_bytes += block_size;
-        block
-    }
-
-    fn get_free_block(&mut self, p: &mut AllocParams) -> bool {
-        let search_key: SizeKey = (p.stream, p.size, -1, 0);
-        let chosen = {
-            let pool = &self.pools[p.pool];
-            let mut it = pool.blocks.range(search_key..);
-            let Some((&key, &first)) = it.next() else {
-                return false;
-            };
-            if key.0 != p.stream {
-                return false;
-            }
-            let expandable_size = |id: BlockId| {
-                let b = &self.blocks[&id];
-                b.size
-                    + match b.next {
-                        Some(n) if !self.blocks[&n].mapped => self.blocks[&n].size,
-                        _ => 0,
-                    }
-            };
-            let mut cur = first;
-            for (&next_key, &next) in it {
-                if next_key.0 != p.stream || expandable_size(next) >= expandable_size(cur) {
-                    break;
+        if !core.b(candidate).mapped {
+            let to_map = core.b(candidate).size.min(size);
+            let ok = match self.map_block(core, candidate, to_map) {
+                Ok(ok) => ok,
+                Err(error) => {
+                    self.cleanup_fresh_candidate(core, candidate);
+                    return Err(error);
                 }
-                cur = next;
+            };
+            if !ok {
+                self.cleanup_fresh_candidate(core, candidate);
+                return Ok(None);
             }
-            cur
-        };
-        p.block = Some(chosen);
-        self.erase_from_blocks(chosen);
-        true
+        }
+        while core.b(candidate).size < size {
+            let remaining = size - core.b(candidate).size;
+            let new_candidate = core.b(candidate).next.expect("unmapped successor");
+            let to_map = remaining.min(core.b(new_candidate).size);
+            if !self.map_block(core, new_candidate, to_map)? {
+                return Ok(None);
+            }
+            candidate = new_candidate;
+        }
+        core.erase_from_blocks(candidate);
+        Ok(Some(candidate))
     }
 
-    fn alloc_block(&mut self, p: &mut AllocParams, is_retry: bool) -> Result<bool> {
-        if is_retry {
-            self.stats.num_alloc_retries += 1;
+    /// Unmap every wholly free mapping of `pool`'s segments and tear down segments that hold
+    /// a single idle block. Retiring segments are retried first.
+    fn release_pool(&mut self, core: &mut BlockCore, pool: usize) -> Result<()> {
+        let retired = self.retry_retiring(core);
+        let segment_ids: Vec<SegmentId> = core
+            .blocks
+            .values()
+            .filter(|b| b.prev.is_none() && b.pool == pool)
+            .map(|b| b.segment)
+            .collect();
+        for seg_id in segment_ids {
+            let Some(seg) = self.segments.get_mut(&seg_id) else {
+                continue;
+            };
+            seg.retry_releases(self.driver.as_mut())?;
+            for (map_ptr, map_len) in seg.mappings() {
+                self.unmap_free_mapping(core, seg_id, map_ptr, map_len)?;
+            }
+            // Tear down a segment that holds only one idle block covering it wholly.
+            let sole = core
+                .blocks
+                .iter()
+                .find(|(_, b)| b.segment == seg_id && b.prev.is_none())
+                .filter(|(_, b)| b.next.is_none() && b.is_idle())
+                .map(|(&id, _)| id);
+            if let Some(block_id) = sole {
+                core.erase_from_index(block_id);
+                core.remove_block(block_id);
+                let seg = self.segments.remove(&seg_id).expect("live segment");
+                self.destroy_segment(core, seg)?;
+            }
         }
-        p.block = self.try_allocate_expandable_block(p.stream, p.pool, p.size)?;
-        Ok(p.block.is_some())
+        retired
     }
 
-    fn release_cached_blocks(&mut self) -> Result<()> {
-        self.synchronize_and_free_events()?;
-        self.release_blocks(LARGE)?;
-        self.release_blocks(SMALL)
+    fn out_of_memory(bytes: usize) -> Error {
+        Error::OutOfMemory { bytes }
+    }
+}
+
+impl Segments {
+    /// One teardown attempt with its accounting: unmapped bytes leave `reserved_bytes` as
+    /// they go, a fallback allocation once `hipFree` succeeded.
+    fn try_destroy(&mut self, core: &mut BlockCore, seg: &mut Segment) -> Result<()> {
+        let (bytes_before, count_before) = seg.mapped();
+        let result = seg.destroy(self.driver.as_mut());
+        let (bytes_after, count_after) = seg.mapped();
+        core.stats.reserved_bytes -= (bytes_before - bytes_after) as u64;
+        core.stats.num_device_free += (count_before - count_after) as u64;
+        if result.is_ok() && seg.is_fallback() {
+            core.stats.reserved_bytes -= seg.size as u64;
+            core.stats.num_device_free += 1;
+        }
+        result
     }
 
-    /// Split a free mapped block at `offset`, returning the new right-hand block id.
-    fn split_free_block(&mut self, id: BlockId, offset: usize) -> BlockId {
-        let (stream, pool, rc, ptr, size, segment, next) = {
-            let b = self.b(id);
-            assert!(
-                !b.allocated
-                    && !b.quarantined
-                    && b.mapped
-                    && b.event_count == 0
-                    && b.stream_uses.is_empty()
-            );
-            assert!(offset > 0 && offset < b.size);
-            (
-                b.stream,
-                b.pool,
-                b.registration_counter,
-                b.ptr,
-                b.size,
-                b.segment,
-                b.next,
-            )
-        };
-        self.erase_from_blocks(id);
-        let mut right = Block::new(stream, size - offset, pool, ptr + offset as u64, segment);
-        right.registration_counter = rc;
-        right.next = next;
-        right.prev = Some(id);
-        let right = self.new_block(right);
-        {
-            let b = self.bm(id);
-            b.size = offset;
-            b.next = Some(right);
+    /// Tear down a segment that left the live table; on failure keep it in `retiring`.
+    fn destroy_segment(&mut self, core: &mut BlockCore, mut seg: Segment) -> Result<()> {
+        let result = self.try_destroy(core, &mut seg);
+        if result.is_err() {
+            self.retiring.push(seg);
         }
-        if let Some(n) = next {
-            self.bm(n).prev = Some(right);
+        result
+    }
+
+    /// Retry every retiring segment once; the first error is returned after all were tried.
+    fn retry_retiring(&mut self, core: &mut BlockCore) -> Result<()> {
+        let mut first_error = None;
+        for mut seg in std::mem::take(&mut self.retiring) {
+            if let Err(error) = self.try_destroy(core, &mut seg) {
+                self.retiring.push(seg);
+                first_error.get_or_insert(error);
+            }
         }
-        self.insert_into_blocks(id);
-        self.insert_into_blocks(right);
-        right
+        first_error.map_or(Ok(()), Err)
     }
 
     /// Unmap one wholly free mapping range, splitting surrounding free blocks as needed.
     fn unmap_free_mapping(
         &mut self,
+        core: &mut BlockCore,
         seg_id: SegmentId,
         map_ptr: u64,
         map_len: usize,
     ) -> Result<()> {
         // Find the block containing map_ptr and verify its whole mapping is free and mapped.
-        let start = self
+        let start = core
             .blocks
             .iter()
             .find(|(_, b)| {
@@ -905,12 +850,6 @@ impl State {
         let Some(start) = start else {
             return Ok(());
         };
-        {
-            let b = self.b(start);
-            if b.allocated || b.event_count > 0 || !b.stream_uses.is_empty() || !b.mapped {
-                return Ok(());
-            }
-        }
         let map_end = map_ptr + map_len as u64;
         // Verify coverage of the whole mapping by free mapped blocks.
         let mut cursor = Some(start);
@@ -919,8 +858,8 @@ impl State {
             let Some(id) = cursor else {
                 return Ok(());
             };
-            let b = self.b(id);
-            if b.allocated || b.event_count > 0 || !b.stream_uses.is_empty() || !b.mapped {
+            let b = core.b(id);
+            if !b.is_idle() || !b.mapped {
                 return Ok(());
             }
             if b.ptr <= covered && covered < b.ptr + b.size as u64 {
@@ -928,29 +867,24 @@ impl State {
             } else {
                 return Ok(());
             }
-            if covered >= map_end {
-                break;
-            }
             cursor = b.next;
         }
-        if covered < map_end {
-            return Ok(());
-        }
-        // Align boundaries to block boundaries.
+        // Align boundaries to block boundaries. A quarantined block covers exactly its
+        // mapping, so it is never split.
         let target = {
-            let b = self.b(start);
+            let b = core.b(start);
             if b.ptr < map_ptr {
-                self.split_free_block(start, (map_ptr - b.ptr) as usize)
+                core.split_free_block(start, (map_ptr - b.ptr) as usize)
             } else {
                 start
             }
         };
-        let target_end = self.b(target).ptr + self.b(target).size as u64;
+        let target_end = core.b(target).ptr + core.b(target).size as u64;
         if target_end > map_end {
-            self.split_free_block(target, (map_end - map_ptr) as usize);
+            core.split_free_block(target, (map_end - map_ptr) as usize);
         }
-        assert_eq!(self.b(target).ptr, map_ptr);
-        assert_eq!(self.b(target).size, map_len);
+        assert_eq!(core.b(target).ptr, map_ptr);
+        assert_eq!(core.b(target).size, map_len);
         // The stream is synchronised inside unmap_mapping before unmapping.
         let (unmapped, release_error) = {
             let seg = self.segments.get_mut(&seg_id).expect("live segment");
@@ -959,90 +893,35 @@ impl State {
         if unmapped == 0 {
             return Ok(());
         }
-        self.erase_from_blocks(target);
+        core.erase_from_blocks(target);
         {
-            let b = self.bm(target);
+            let b = core.bm(target);
             b.size = unmapped;
             b.mapped = false;
             b.quarantined = false;
         }
-        let prev = self.b(target).prev;
-        self.try_merge_blocks(target, prev);
-        let next = self.b(target).next;
-        self.try_merge_blocks(target, next);
-        self.insert_unmapped(target);
-        self.stats.reserved_bytes -= unmapped as u64;
-        self.stats.num_device_free += 1;
+        let prev = core.b(target).prev;
+        core.try_merge_blocks(target, prev);
+        let next = core.b(target).next;
+        core.try_merge_blocks(target, next);
+        core.insert_unmapped(target);
+        core.stats.reserved_bytes -= unmapped as u64;
+        core.stats.num_device_free += 1;
         if let Some(error) = release_error {
             return Err(error);
         }
         Ok(())
     }
 
-    fn release_blocks(&mut self, pool: usize) -> Result<()> {
-        let segment_ids: Vec<SegmentId> = self
-            .blocks
-            .iter()
-            .filter(|(_, b)| b.prev.is_none() && b.pool == pool)
-            .map(|(_, b)| b.segment)
-            .collect();
-        for seg_id in segment_ids {
-            if !self.segments.contains_key(&seg_id) {
-                continue;
-            }
-            {
-                let seg = self.segments.get_mut(&seg_id).expect("live segment");
-                seg.retry_releases(self.driver.as_mut())?;
-            }
-            let mappings = self
-                .segments
-                .get(&seg_id)
-                .map(Segment::mappings)
-                .unwrap_or_default();
-            for (map_ptr, map_len) in mappings {
-                self.unmap_free_mapping(seg_id, map_ptr, map_len)?;
-            }
-            // Destroy a segment that holds only one idle free block covering it wholly.
-            let empty = self
-                .blocks
-                .iter()
-                .find(|(_, b)| b.segment == seg_id && b.prev.is_none())
-                .map(|(&id, b)| {
-                    (
-                        id,
-                        b.next.is_none()
-                            && !b.allocated
-                            && b.event_count == 0
-                            && b.stream_uses.is_empty(),
-                    )
-                })
-                .filter(|&(_, only)| only);
-            if let Some((block_id, _)) = empty {
-                let Some(seg) = self.segments.remove(&seg_id) else {
-                    continue;
-                };
-                let mapped = self.b(block_id).mapped;
-                if mapped {
-                    self.erase_from_blocks(block_id);
-                } else {
-                    self.erase_unmapped(block_id);
-                }
-                self.blocks.remove(&block_id);
-                let was_fallback = seg.is_fallback();
-                let seg_size = seg.size;
-                seg.destroy(self.driver.as_mut())?;
-                self.stats.segments = self.segments.len();
-                if was_fallback {
-                    self.stats.reserved_bytes -= seg_size as u64;
-                    self.stats.num_device_free += 1;
-                }
-            }
-        }
-        Ok(())
+    fn new_segment_id(&mut self) -> SegmentId {
+        let id = self.next_segment;
+        self.next_segment += 1;
+        id
     }
 
     fn find_expandable_block(
         &mut self,
+        core: &mut BlockCore,
         stream: u64,
         pool: usize,
         size: usize,
@@ -1051,415 +930,194 @@ impl State {
             let Some(seg) = Segment::new_fallback(self.driver.as_mut(), stream, size)? else {
                 return Ok(None);
             };
-            let seg_id = self.next_segment;
-            self.next_segment += 1;
+            let seg_id = self.new_segment_id();
             let ptr = seg.ptr;
-            let mut block = Block::new(stream, size, pool, ptr, seg_id);
-            block.registration_counter = next_registration_counter();
             self.segments.insert(seg_id, seg);
-            self.stats.segments = self.segments.len();
-            let block = self.new_block(block);
-            self.insert_into_blocks(block);
-            self.stats.reserved_bytes += size as u64;
-            self.stats.num_device_alloc += 1;
+            let block = core.add_segment_block(stream, size, pool, ptr, seg_id, true);
+            core.stats.reserved_bytes += size as u64;
+            core.stats.num_device_alloc += 1;
             return Ok(Some(block));
         };
-        let allocatable = |s: &Self, b: Option<BlockId>| match b {
-            Some(id) => {
-                let b = s.b(id);
-                !b.allocated && !b.quarantined && b.event_count == 0 && b.stream_uses.is_empty()
-            }
-            None => false,
-        };
-        let has_room = |s: &Self, mut b: Option<BlockId>| {
-            let mut bytes = 0;
-            while bytes < size && allocatable(s, b) {
-                let id = b.expect("allocatable");
-                bytes += s.b(id).size;
-                b = s.b(id).next;
-            }
-            bytes >= size
-        };
-        let candidates: Vec<BlockId> = self.pools[pool]
-            .unmapped
-            .range((stream, 0)..)
-            .take_while(|(key, _)| key.0 == stream)
-            .map(|(_, &id)| id)
-            .collect();
-        for c in candidates {
-            let mut c = c;
-            let prev = self.b(c).prev;
-            if allocatable(self, prev) {
-                c = prev.expect("allocatable");
-            }
-            if has_room(self, Some(c)) {
-                return Ok(Some(c));
-            }
+        if let Some(candidate) = core.find_unmapped_candidate(stream, pool, size) {
+            return Ok(Some(candidate));
         }
         let seg = Segment::new_vmm(self.driver.as_mut(), stream, granularity)?;
         if seg.size < size {
-            seg.destroy(self.driver.as_mut())?;
+            self.destroy_segment(core, seg)?;
             return Ok(None);
         }
-        let seg_id = self.next_segment;
-        self.next_segment += 1;
-        let ptr = seg.ptr;
-        let seg_size = seg.size;
+        let seg_id = self.new_segment_id();
+        let (ptr, seg_size) = (seg.ptr, seg.size);
         self.segments.insert(seg_id, seg);
-        self.stats.segments = self.segments.len();
-        let mut candidate = Block::new(stream, seg_size, pool, ptr, seg_id);
-        candidate.mapped = false;
-        candidate.registration_counter = next_registration_counter();
-        let candidate = self.new_block(candidate);
-        self.insert_unmapped(candidate);
-        Ok(Some(candidate))
+        Ok(Some(core.add_segment_block(
+            stream, seg_size, pool, ptr, seg_id, false,
+        )))
     }
 
     /// Record a block whose VA mapping exists after a failed access/rollback as mapped
     /// but quarantined: kept out of every free index until cache release unmaps it.
-    fn quarantine_mapped_block(&mut self, to_map: BlockId, mapped_len: usize) {
-        let (block_size, segment_id, ptr, stream, pool, rc, next) = {
-            let b = self.b(to_map);
-            (
-                b.size,
-                b.segment,
-                b.ptr,
-                b.stream,
-                b.pool,
-                b.registration_counter,
-                b.next,
-            )
-        };
-        if self.b(to_map).mapped || self.b(to_map).quarantined {
+    fn quarantine_mapped_block(
+        &mut self,
+        core: &mut BlockCore,
+        to_map: BlockId,
+        mapped_len: usize,
+    ) {
+        if core.b(to_map).mapped || core.b(to_map).quarantined {
             return;
         }
-        self.erase_unmapped(to_map);
-        self.bm(to_map).mapped = true;
-        self.bm(to_map).quarantined = true;
-        if mapped_len < block_size {
-            let mut remaining = Block::new(
-                stream,
-                block_size - mapped_len,
-                pool,
-                ptr + mapped_len as u64,
-                segment_id,
-            );
-            remaining.mapped = false;
-            remaining.registration_counter = rc;
-            let remaining = self.new_block(remaining);
-            self.splice(remaining, Some(to_map), next);
-            self.insert_unmapped(remaining);
-            self.bm(to_map).size = mapped_len;
+        core.erase_unmapped(to_map);
+        if mapped_len < core.b(to_map).size {
+            core.split_unmapped_tail(to_map, mapped_len);
         }
-        self.stats.reserved_bytes += mapped_len as u64;
-        self.stats.num_device_alloc += 1;
+        let b = core.bm(to_map);
+        b.mapped = true;
+        b.quarantined = true;
+        core.stats.reserved_bytes += mapped_len as u64;
+        core.stats.num_device_alloc += 1;
     }
 
-    fn map_block(&mut self, to_map: BlockId, size: usize) -> Result<bool> {
+    fn map_block(&mut self, core: &mut BlockCore, to_map: BlockId, size: usize) -> Result<bool> {
         let (ptr, block_size, segment_id, mapped) = {
-            let b = self.b(to_map);
+            let b = core.b(to_map);
             (b.ptr, b.size, b.segment, b.mapped)
         };
         assert!(!mapped && size <= block_size);
-        let mapped_len = {
-            let seg = self.segments.get_mut(&segment_id).expect("live segment");
-            match seg.map(self.driver.as_mut(), ptr, size) {
-                Ok(n) => n,
-                Err(error) => {
-                    if let Some(lingering) = self
-                        .segments
-                        .get(&segment_id)
-                        .and_then(|s| s.mapping_len_at(ptr))
-                    {
-                        self.quarantine_mapped_block(to_map, lingering);
-                    }
-                    return Err(error);
+        let seg = self.segments.get_mut(&segment_id).expect("live segment");
+        let mapped_len = match seg.map(self.driver.as_mut(), ptr, size) {
+            Ok(n) => n,
+            Err(error) => {
+                if let Some(lingering) = seg.mapping_len_at(ptr) {
+                    self.quarantine_mapped_block(core, to_map, lingering);
                 }
+                return Err(error);
             }
         };
         if mapped_len == 0 {
             return Ok(false);
         }
         assert!(mapped_len >= size && mapped_len <= block_size);
-        self.erase_unmapped(to_map);
-        self.bm(to_map).mapped = true;
-        if mapped_len < block_size {
-            let (stream, pool, registration_counter, next) = {
-                let b = self.b(to_map);
-                (b.stream, b.pool, b.registration_counter, b.next)
-            };
-            let mut remaining = Block::new(
-                stream,
-                block_size - mapped_len,
-                pool,
-                ptr + mapped_len as u64,
-                segment_id,
-            );
-            remaining.mapped = false;
-            remaining.registration_counter = registration_counter;
-            let remaining = self.new_block(remaining);
-            self.splice(remaining, Some(to_map), next);
-            self.insert_unmapped(remaining);
-            self.bm(to_map).size = mapped_len;
-        }
-        let prev = self.b(to_map).prev;
-        self.try_merge_blocks(to_map, prev);
-        let next = self.b(to_map).next;
-        self.try_merge_blocks(to_map, next);
-        self.insert_into_blocks(to_map);
-        self.stats.reserved_bytes += mapped_len as u64;
-        self.stats.num_device_alloc += 1;
+        core.commit_mapping(to_map, mapped_len);
         Ok(true)
     }
 
-    /// Remove a fresh segment whose first mapping attempt failed, so it does not leak.
-    fn cleanup_fresh_candidate(&mut self, candidate: BlockId) {
-        let Some(block) = self.blocks.get(&candidate) else {
+    /// Remove a fresh segment whose first mapping attempt failed, so it does not leak. A
+    /// failed teardown keeps the segment in `retiring`.
+    fn cleanup_fresh_candidate(&mut self, core: &mut BlockCore, candidate: BlockId) {
+        let Some(block) = core.blocks.get(&candidate) else {
             return;
         };
-        if block.prev.is_some() || block.next.is_some() {
+        if block.is_split() {
             return;
         }
         let seg_id = block.segment;
-        let _ = self.erase_unmapped(candidate);
-        self.blocks.remove(&candidate);
+        core.erase_from_index(candidate);
+        core.remove_block(candidate);
         if let Some(seg) = self.segments.remove(&seg_id) {
-            let _ = seg.destroy(self.driver.as_mut());
-            self.stats.segments = self.segments.len();
+            let _ = self.destroy_segment(core, seg);
         }
     }
 
-    fn try_allocate_expandable_block(
-        &mut self,
-        stream: u64,
-        pool: usize,
-        size: usize,
-    ) -> Result<Option<BlockId>> {
-        let Some(mut candidate) = self.find_expandable_block(stream, pool, size)? else {
-            return Ok(None);
-        };
-        if !self.b(candidate).mapped {
-            let to_map = self.b(candidate).size.min(size);
-            let mapped = self.map_block(candidate, to_map);
-            let ok = match mapped {
-                Ok(ok) => ok,
-                Err(error) => {
-                    self.cleanup_fresh_candidate(candidate);
-                    return Err(error);
+    /// Return every segment to the driver, live blocks included (allocator teardown).
+    ///
+    /// Foreign streams recorded on blocks that are still allocated or whose retirement event
+    /// could not be recorded are synchronised first; a segment with such a block whose
+    /// stream cannot be synchronised is left mapped (leaked) rather than freed under running
+    /// work. Each segment's own stream is synchronised by its teardown.
+    fn teardown(&mut self, core: &mut BlockCore) {
+        let mut foreign: Vec<(u64, SegmentId)> = core
+            .blocks
+            .values()
+            .flat_map(|b| b.stream_uses.iter().map(|&stream| (stream, b.segment)))
+            .collect();
+        // Retirement events that were never synchronised guard foreign work too.
+        for (&stream, queue) in &core.events {
+            for &(_, block) in queue {
+                if let Some(b) = core.blocks.get(&block) {
+                    foreign.push((stream, b.segment));
                 }
-            };
+            }
+        }
+        let mut synced = HashMap::new();
+        let mut unsafe_segments = std::collections::HashSet::new();
+        for (stream, segment) in foreign {
+            let ok = *synced
+                .entry(stream)
+                .or_insert_with(|| self.driver.stream_synchronize(stream).is_ok());
             if !ok {
-                self.cleanup_fresh_candidate(candidate);
-                return Ok(None);
+                unsafe_segments.insert(segment);
             }
         }
-        while self.b(candidate).size < size {
-            let remaining = size - self.b(candidate).size;
-            let new_candidate = self.b(candidate).next.expect("unmapped successor");
-            let to_map = remaining.min(self.b(new_candidate).size);
-            if !self.map_block(new_candidate, to_map)? {
-                return Ok(None);
+        let ids: Vec<SegmentId> = self.segments.keys().copied().collect();
+        for id in ids {
+            if unsafe_segments.contains(&id) {
+                continue;
             }
-            candidate = new_candidate;
+            let seg = self.segments.remove(&id).expect("live segment");
+            let _ = self.destroy_segment(core, seg);
         }
-        self.erase_from_blocks(candidate);
-        Ok(Some(candidate))
+        // One more attempt for whatever failed, then give up: there is no later.
+        let _ = self.retry_retiring(core);
+    }
+}
+
+/// The allocator state: the shared block policy and the HIP segments behind it.
+struct State {
+    core: BlockCore,
+    backend: Segments,
+}
+
+impl State {
+    fn new(driver: Box<dyn Driver>) -> Self {
+        let vmm_granularity = driver.vmm_granularity();
+        Self {
+            // A block whose foreign-stream event could not be recorded is retried, so a
+            // transient driver error does not strand it.
+            core: BlockCore::new(true),
+            backend: Segments {
+                driver,
+                vmm_granularity,
+                segments: HashMap::new(),
+                next_segment: 1,
+                retiring: Vec::new(),
+            },
+        }
+    }
+
+    fn malloc(&mut self, orig_size: usize, stream: u64) -> Result<u64> {
+        t4a_caching_core::malloc(&mut self.core, &mut self.backend, orig_size, stream)
+    }
+
+    fn release_cached_blocks(&mut self) -> Result<()> {
+        t4a_caching_core::release_cached_blocks(&mut self.core, &mut self.backend)
     }
 
     fn free_locked(&mut self, block: BlockId) -> Result<()> {
-        let size = {
-            let b = self.bm(block);
-            b.allocated = false;
-            b.size as u64
-        };
-        self.stats.allocated_bytes -= size;
-        if !self.b(block).stream_uses.is_empty() {
-            self.insert_events(block)
-        } else {
-            self.free_block(block);
-            Ok(())
-        }
+        self.core.free_locked(self.backend.driver.as_mut(), block)
     }
 
-    fn free_block(&mut self, block: BlockId) {
-        {
-            let b = self.b(block);
-            assert!(!b.allocated && b.event_count == 0 && b.stream_uses.is_empty());
-        }
-        let original_block_size = self.b(block).size as u64;
-        for candidate in [self.b(block).prev, self.b(block).next] {
-            self.try_merge_blocks(block, candidate);
-        }
-        self.insert_into_blocks(block);
-        self.stats.active_bytes -= original_block_size;
+    /// Allocator teardown: release the idle cache, then every remaining segment including
+    /// those holding outstanding raw allocations (their pointers become invalid), then every
+    /// event.
+    fn teardown(&mut self) {
+        let _ = self.release_cached_blocks();
+        self.backend.teardown(&mut self.core);
+        self.core.clear_blocks();
+        self.core.destroy_events(self.backend.driver.as_mut());
     }
 
-    fn try_merge_blocks(&mut self, dst: BlockId, src: Option<BlockId>) -> usize {
-        let Some(src) = src else {
-            return 0;
-        };
-        {
-            let s = self.b(src);
-            if s.allocated
-                || s.quarantined
-                || self.b(dst).quarantined
-                || s.event_count > 0
-                || !s.stream_uses.is_empty()
-                || self.b(dst).mapped != s.mapped
-                || s.segment != self.b(dst).segment
-                || s.pool != self.b(dst).pool
-                || s.stream != self.b(dst).stream
-            {
-                return 0;
-            }
-        }
-        if !self.b(dst).is_split() && !self.b(src).is_split() {
-            return 0;
-        }
-        let (src_ptr, src_prev, src_next, subsumed_size, src_mapped) = {
-            let s = self.b(src);
-            (s.ptr, s.prev, s.next, s.size, s.mapped)
-        };
-        let erased = if src_mapped {
-            self.erase_from_blocks(src)
-        } else {
-            self.erase_unmapped(src)
-        };
-        debug_assert!(erased);
-        if self.b(dst).prev == Some(src) {
-            let d = self.bm(dst);
-            d.ptr = src_ptr;
-            d.prev = src_prev;
-            if let Some(prev) = src_prev {
-                self.bm(prev).next = Some(dst);
-            }
-        } else {
-            self.bm(dst).next = src_next;
-            if let Some(next) = src_next {
-                self.bm(next).prev = Some(dst);
-            }
-        }
-        self.bm(dst).size += subsumed_size;
-        self.blocks.remove(&src);
-        subsumed_size
-    }
-
-    fn record_stream(&mut self, block: BlockId, stream: u64) {
-        let b = self.bm(block);
-        if stream == b.stream {
-            return;
-        }
-        b.stream_uses.insert(stream);
-    }
-    fn get_event(&mut self) -> Result<u64> {
-        match self.event_pool.pop() {
-            Some(e) => Ok(e),
-            None => self.driver.event_create(),
-        }
-    }
-    fn insert_events(&mut self, block: BlockId) -> Result<()> {
-        let mut streams = std::mem::take(&mut self.bm(block).stream_uses).into_iter();
-        while let Some(stream) = streams.next() {
-            let event = match self.get_event() {
-                Ok(e) => e,
-                Err(error) => {
-                    let uses = &mut self.bm(block).stream_uses;
-                    uses.insert(stream);
-                    uses.extend(streams);
-                    return Err(error);
-                }
-            };
-            if let Err(error) = self.driver.event_record(event, stream) {
-                self.event_pool.push(event);
-                let uses = &mut self.bm(block).stream_uses;
-                uses.insert(stream);
-                uses.extend(streams);
-                return Err(error);
-            }
-            self.bm(block).event_count += 1;
-            self.events
-                .entry(stream)
-                .or_default()
-                .push_back((event, block));
-        }
-        Ok(())
-    }
-    /// Retry event recording for blocks whose earlier `free` failed while recording a
-    /// foreign-stream event, so a transient driver error does not strand the block.
-    fn retry_pending_frees(&mut self) -> Result<()> {
-        let pending: Vec<BlockId> = self
-            .blocks
-            .iter()
-            .filter(|(_, b)| !b.allocated && !b.stream_uses.is_empty())
-            .map(|(&id, _)| id)
-            .collect();
-        for id in pending {
-            if self
-                .blocks
-                .get(&id)
-                .is_some_and(|b| !b.stream_uses.is_empty())
-            {
-                self.insert_events(id)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn process_events(&mut self) -> Result<()> {
-        let streams: Vec<u64> = self.events.keys().copied().collect();
-        for stream in streams {
-            while let Some(&(event, block)) = self.events.get(&stream).and_then(|q| q.front()) {
-                if !self.driver.event_query(event)? {
-                    break;
-                }
-                self.retire_event(stream, event, block);
-            }
-            if self.events.get(&stream).is_some_and(|q| q.is_empty()) {
-                self.events.remove(&stream);
-            }
-        }
-        Ok(())
-    }
-    fn retire_event(&mut self, stream: u64, event: u64, block: BlockId) {
-        self.events.get_mut(&stream).expect("queue").pop_front();
-        self.event_pool.push(event);
-        let ready = {
-            let b = self.bm(block);
-            b.event_count -= 1;
-            b.event_count == 0 && b.stream_uses.is_empty()
-        };
-        if ready {
-            self.free_block(block);
-        }
-    }
-    fn synchronize_and_free_events(&mut self) -> Result<()> {
-        self.stats.num_sync_all_streams += 1;
-        loop {
-            self.retry_pending_frees()?;
-            let streams: Vec<u64> = self.events.keys().copied().collect();
-            if streams.is_empty() {
-                let still_pending = self
-                    .blocks
-                    .values()
-                    .any(|b| !b.allocated && !b.stream_uses.is_empty());
-                if !still_pending {
-                    return Ok(());
-                }
-                continue;
-            }
-            for stream in streams {
-                while let Some(&(event, block)) = self.events.get(&stream).and_then(|q| q.front()) {
-                    self.driver.event_synchronize(event)?;
-                    self.retire_event(stream, event, block);
-                }
-                self.events.remove(&stream);
-            }
-        }
-    }
     fn snapshot(&self) -> CachingAllocatorStats {
-        let mut stats = self.stats;
-        stats.segments = self.segments.len();
-        stats
+        let c = self.core.stats;
+        CachingAllocatorStats {
+            allocated_bytes: c.allocated_bytes,
+            reserved_bytes: c.reserved_bytes,
+            active_bytes: c.active_bytes,
+            segments: self.backend.segments.len() + self.backend.retiring.len(),
+            num_alloc_retries: c.num_alloc_retries,
+            num_ooms: c.num_ooms,
+            num_sync_all_streams: c.num_sync_all_streams,
+            num_device_alloc: c.num_device_alloc,
+            num_device_free: c.num_device_free,
+        }
     }
 }
 
@@ -1556,7 +1214,7 @@ impl CachingAllocator {
     /// [`Error::InvalidArgument`] for an unknown pointer, or an event recording error.
     pub fn free_ptr(&self, ptr: u64) -> Result<()> {
         let mut state = self.lock();
-        let Some(block) = state.allocated_blocks.remove(&ptr) else {
+        let Some(block) = state.core.allocated_blocks.remove(&ptr) else {
             return Err(Error::invalid("invalid device pointer"));
         };
         state.free_locked(block)
@@ -1569,10 +1227,10 @@ impl CachingAllocator {
     /// [`Error::InvalidArgument`] for a pointer that is not live in this allocator.
     pub fn record_stream(&self, ptr: u64, stream: u64) -> Result<()> {
         let mut state = self.lock();
-        let Some(&block) = state.allocated_blocks.get(&ptr) else {
+        let Some(&block) = state.core.allocated_blocks.get(&ptr) else {
             return Err(Error::invalid("invalid device pointer"));
         };
-        state.record_stream(block, stream);
+        state.core.record_stream(block, stream);
         Ok(())
     }
 
@@ -1595,7 +1253,7 @@ impl CachingAllocator {
     /// Driver errors while synchronising events, unmapping, or freeing.
     pub fn trim_to(&self, keep_bytes: usize) -> Result<()> {
         let mut state = self.lock();
-        if state.stats.reserved_bytes <= keep_bytes as u64 {
+        if state.core.stats.reserved_bytes <= keep_bytes as u64 {
             return Ok(());
         }
         state.release_cached_blocks()
@@ -1611,14 +1269,17 @@ impl CachingAllocator {
     }
 }
 
+/// Dropping the allocator releases the idle cache, then returns every remaining segment to
+/// the driver, including segments holding outstanding raw allocations from
+/// [`CachingAllocator::malloc`] that were never passed to [`CachingAllocator::free_ptr`].
+/// The streams those blocks were allocated on or recorded for are synchronised first, so no
+/// queued work still uses them; the pointers are invalid afterwards. A segment whose foreign
+/// stream cannot be synchronised is leaked instead of freed, and a teardown step the driver
+/// refuses is retried once before the allocator gives up on it. Every event is destroyed.
 impl Drop for CachingAllocator {
     fn drop(&mut self) {
         let state = self.state.get_mut().unwrap_or_else(|p| p.into_inner());
-        let _ = state.release_cached_blocks();
-        let events = std::mem::take(&mut state.event_pool);
-        for event in events {
-            state.driver.event_destroy(event);
-        }
+        state.teardown();
     }
 }
 
