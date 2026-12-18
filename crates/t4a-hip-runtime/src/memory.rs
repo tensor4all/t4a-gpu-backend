@@ -103,8 +103,8 @@ impl Domain {
         })
     }
 
-    pub(crate) fn trim(&self, _keep_bytes: usize) -> Result<()> {
-        self.allocator.empty_cache()
+    pub(crate) fn trim(&self, keep_bytes: usize) -> Result<()> {
+        self.allocator.trim_to(keep_bytes)
     }
 }
 
@@ -127,13 +127,12 @@ impl Drop for Domain {
     }
 }
 
-/// Memory held by one runtime's pool.
+/// Memory accounted by one caching allocator (shared allocators aggregate all runtimes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PoolStats {
-    /// Bytes currently allocated to live buffers (`hipMemPoolAttrUsedMemCurrent`).
+    /// Bytes currently allocated to live buffers.
     pub used_bytes: u64,
-    /// Bytes the pool holds from the device, used or cached
-    /// (`hipMemPoolAttrReservedMemCurrent`).
+    /// Bytes of physical backing mapped or allocated, live or cached.
     pub reserved_bytes: u64,
 }
 
@@ -159,8 +158,8 @@ impl Drop for Allocation {
 /// A device allocation from one runtime's pool.
 ///
 /// Handles carry no submission authority. Clones share the allocation; the last drop
-/// queues `hipFreeAsync` on the owning stream, which is already ordered after every
-/// use submitted through that runtime, including vendor calls made in a raw scope.
+/// returns the block to the runtime's caching allocator on the owning stream (reused in
+/// stream order, or deferred after foreign-stream events retire).
 #[derive(Clone)]
 pub struct Buffer {
     allocation: Arc<Allocation>,

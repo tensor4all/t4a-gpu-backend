@@ -13,8 +13,9 @@
 //! # Design
 //!
 //! - One [`Runtime`] is one execution owner: submission takes `&mut Runtime`.
-//! - [`Buffer`] handles carry no submission authority. Their last drop queues
-//!   `hipFreeAsync` on the owning stream, after every use already queued there.
+//! - [`Buffer`] handles carry no submission authority. Their last drop returns the
+//!   block to the caching allocator, reusable in stream order or after foreign-stream
+//!   retirement events complete.
 //! - Memory comes from a coalescing [`CachingAllocator`]: HIP virtual memory management
 //!   (ROCm 7+) mapped in units of the driver's allocation granularity when available,
 //!   and synchronous `hipMalloc`/`hipFree` backing with the same split/coalesce,
@@ -55,7 +56,7 @@ mod runtime;
 
 pub use caching::{
     AllocatorBacking, AllocatorMode, CachingAllocator, CachingAllocatorStats, K_MIN_BLOCK_SIZE,
-    K_MIN_LARGE_ALLOC, K_ROUND_LARGE, K_SMALL_BUFFER, K_SMALL_SIZE, LARGE_SEGMENT_SIZE,
+    K_SMALL_SIZE,
 };
 pub use device::{device_count, device_info, probe, DeviceInfo};
 pub use error::{Error, Result};

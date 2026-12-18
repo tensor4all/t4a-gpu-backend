@@ -1,4 +1,4 @@
-//! The execution owner: one HIP stream, one explicit pool, one allocation domain.
+//! The execution owner: one HIP stream, one caching allocator, one allocation domain.
 
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -39,9 +39,9 @@ pub enum PointerClass {
 
 /// A HIP execution owner.
 ///
-/// One runtime owns one real non-blocking stream, one explicitly created memory pool
-/// and one allocation-domain identity. Opening the same ordinal twice yields two
-/// independent runtimes with different streams and pools. Submission takes
+/// One runtime owns one real non-blocking stream, one caching allocator (or a shared
+/// one) and one allocation-domain identity. Opening the same ordinal twice yields two
+/// independent runtimes with different streams and allocators. Submission takes
 /// `&mut Runtime`, so a runtime is `Send` but not `Sync`.
 pub struct Runtime {
     domain: Arc<Domain>,
@@ -104,7 +104,7 @@ impl DomainAnchor {
 }
 
 impl Runtime {
-    /// Open `ordinal` and create its stream and pool.
+    /// Open `ordinal` and create its stream and allocator.
     ///
     /// # Errors
     ///
@@ -268,11 +268,11 @@ impl Runtime {
         self.domain.pool_stats()
     }
 
-    /// Release the allocator's cached idle ranges/backing allocations.
+    /// Release the allocator's cached idle ranges/backing allocations when reserved
+    /// memory exceeds `keep_bytes`.
     ///
-    /// The HIP caching allocator releases whole idle mapped ranges (or fallback backing
-    /// allocations) and keeps live blocks mapped; `keep_bytes` is accepted for API
-    /// compatibility and does not retain partial idle memory.
+    /// At or below `keep_bytes` the cache is kept. Above it, whole idle mapped ranges (or
+    /// fallback backing allocations) are released; live blocks stay mapped.
     ///
     /// # Errors
     ///

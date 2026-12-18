@@ -63,14 +63,16 @@ evo2 is the one that runs on a hosted runner.
 
 ## 2. Ownership
 
-- **One stream, one pool per `Runtime`.** `Runtime::open` checks
-  `hipDeviceAttributeMemoryPoolsSupported` (1 on gfx1151) and creates a non-blocking
-  stream and a `hipMemPoolCreate` pool for the device. Two runtimes on one ordinal have
-  different streams, pools and domain ids (`a_foreign_runtime_or_its_buffers_are_refused`).
-- **Buffers** come from `hipMallocFromPoolAsync` on the runtime's stream. The last drop
-  of a `Buffer` queues `hipFreeAsync` on the same stream, so it is ordered after every
-  use submitted through that runtime, vendor calls included. Each buffer holds the
-  domain alive; the domain destroys pool and stream only after the last buffer.
+- **One stream, one caching allocator per `Runtime` (or one shared allocator).**
+  `Runtime::open` creates a non-blocking stream and a `CachingAllocator` for the device
+  (shared through `Runtime::open_with_allocator` when several streams share it). Two
+  runtimes on one ordinal have different streams and domain ids
+  (`a_foreign_runtime_or_its_buffers_are_refused`).
+- **Buffers** come from `CachingAllocator::malloc` on the runtime's stream. The last
+  drop returns the block to the allocator, reusable on the stream in queue order (or
+  after events recorded for foreign streams complete). Each buffer holds the domain
+  alive; the domain drains its stream, closes/tris the allocator and destroys the stream
+  only after the last buffer.
 - **Copies** are blocking in stage 1 (`hipMemcpyAsync` + `hipStreamSynchronize`), so a
   caller's host slice is never read after `upload` returns. Pinned staging, completion
   handles and cross-runtime copies are not here.

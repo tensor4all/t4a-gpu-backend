@@ -119,10 +119,19 @@ fn cross_stream_record_and_retire_keeps_contents_valid() {
     assert_ne!(rt1.stream_id(), rt2.stream_id());
     let a = rt1.upload(&[7u8; 4096]).expect("upload");
     let pa = buffer_ptr(&mut rt1, &a);
+    // Real foreign-stream work on stream 2 before retiring the block.
+    let hip = t4a_hip_runtime::sys::HipTable::load().expect("hip");
+    let stream2 = rt2.stream_id() as usize as HipStream;
     alloc.record_stream(pa, rt2.stream_id()).expect("record");
+    // SAFETY: stream 2 uses the buffer only until synchronize below, and the
+    // record_stream above keeps the block retired past that work.
+    unsafe {
+        assert_eq!(
+            (hip.memset_async)(pa as usize as *mut c_void, 0x5A, 4096, stream2),
+            0
+        );
+    }
     drop(a);
-    // Force event processing after stream 2 drained; the block becomes reusable on
-    // stream 1 and its contents remain addressable.
     rt2.synchronize().expect("sync rt2");
     let b = rt1.upload(&[9u8; 4096]).expect("upload b");
     let pb = buffer_ptr(&mut rt1, &b);
@@ -171,4 +180,35 @@ fn vmm_impossible_request_reports_oom() {
         Err(Error::OutOfMemory { bytes }) => assert_eq!(bytes, too_large),
         other => panic!("expected OutOfMemory, got {other:?}"),
     }
+}
+
+#[test]
+fn unmapping_a_live_neighbour_hole_remaps_it_without_disturbing_others() {
+    let Some(seed) = require_runtime(AllocatorMode::Vmm) else {
+        return;
+    };
+    drop(seed);
+    let alloc = CachingAllocator::open(0, AllocatorMode::Vmm).expect("allocator");
+    let mut rt = Runtime::open_with_allocator(0, alloc.clone()).expect("runtime");
+    let a = rt.upload(&[1u8; 4096]).expect("a");
+    let b = rt.upload(&[2u8; 8192]).expect("b");
+    let c = rt.upload(&[3u8; 4096]).expect("c");
+    let pa = buffer_ptr(&mut rt, &a);
+    let pb = buffer_ptr(&mut rt, &b);
+    let pc = buffer_ptr(&mut rt, &c);
+    let reserved_three = alloc.stats().reserved_bytes;
+    drop(b);
+    rt.synchronize().expect("sync");
+    alloc.empty_cache().expect("unmap the idle middle mapping");
+    assert!(alloc.stats().reserved_bytes < reserved_three);
+    let d = rt.alloc_zeroed(8192).expect("remap hole");
+    let pd = buffer_ptr(&mut rt, &d);
+    assert_eq!(
+        pd, pb,
+        "lowest idle hole is remapped for the new allocation"
+    );
+    assert_eq!(rt.download(&a).expect("a bytes"), vec![1u8; 4096]);
+    assert_eq!(rt.download(&c).expect("c bytes"), vec![3u8; 4096]);
+    assert!(rt.download(&d).expect("d bytes").iter().all(|&x| x == 0));
+    let _ = (pa, pc);
 }

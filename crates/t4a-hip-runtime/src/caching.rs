@@ -1,6 +1,11 @@
 //! A coalescing caching allocator for HIP built on the same block policy as
 //! `t4a-cuda-runtime::CachingAllocator`.
 //!
+//! Provenance: adapted from `crates/t4a-cuda-runtime/src/caching.rs` in this same
+//! repository, which is a port of PyTorch's `c10/cuda/CUDACachingAllocator.cpp` at
+//! pytorch@0f642aa7b59127879b8ec612467f99f7a4bb91aa; both are distributed under this
+//! repository's MIT OR Apache-2.0 license (upstream PyTorch notice applies).
+//!
 //! With HIP virtual memory management (ROCm 7+), one virtual range per
 //! (stream, pool) is reserved and physical memory is mapped on demand in units of
 //! `hipMemGetAllocationGranularity`. Free blocks split and coalesce inside their
@@ -11,7 +16,7 @@
 //! backing with the same block policy, stream retirement, accounting, and
 //! release-idle-then-retry behaviour. Only whole idle backing allocations are freed.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -25,20 +30,10 @@ use t4a_hip_sys::{
 use crate::device::check;
 use crate::error::{Error, Result};
 
-/// "small" allocations are packed in 2 MiB blocks.
-pub const K_SMALL_BUFFER: usize = 2_097_152;
 /// All sizes are rounded to at least 512 bytes.
 pub const K_MIN_BLOCK_SIZE: usize = 512;
 /// Largest "small" allocation is 1 MiB.
 pub const K_SMALL_SIZE: usize = 1_048_576;
-/// Allocations between 1 and 10 MiB may use the large pool.
-pub const K_MIN_LARGE_ALLOC: usize = 10_485_760;
-/// Round large requests to 2 MiB.
-pub const K_ROUND_LARGE: usize = 2_097_152;
-/// Default large mapping granularity policy constant.
-pub const LARGE_SEGMENT_SIZE: usize = 20_971_520;
-const MAX_SPLIT_SIZE: usize = usize::MAX;
-const MAX_NON_SPLIT_ROUNDING_SIZE: usize = 20_971_520;
 
 static REGISTRATION_COUNTER_GLOBAL: AtomicI64 = AtomicI64::new(-1);
 
@@ -363,7 +358,6 @@ struct Block {
     stream_uses: BTreeSet<u64>,
     registration_counter: i64,
     size: usize,
-    requested_size: usize,
     pool: usize,
     ptr: u64,
     allocated: bool,
@@ -381,7 +375,6 @@ impl Block {
             stream_uses: BTreeSet::new(),
             registration_counter: -1,
             size,
-            requested_size: 0,
             pool,
             ptr,
             allocated: false,
@@ -485,47 +478,63 @@ impl Segment {
         // ROCm 7.2.1 can reject hipMemSetAccess on a range adjacent to an existing
         // mapping depending on load order, while accepting the whole contiguous mapped
         // run. Set access over that run (idempotent for earlier mappings).
-        let (mut span_start, mut span_end) = (ptr, ptr + map_len as u64);
-        loop {
-            let mut changed = false;
-            for (&p, m) in mappings.iter() {
-                let end = p + m.size as u64;
-                if end == span_start && p < span_start {
-                    span_start = p;
-                    changed = true;
-                }
-                if p == span_end && end > span_end {
-                    span_end = end;
-                    changed = true;
-                }
+        let mut span_start = ptr;
+        for (&p, m) in mappings.range(..ptr).rev() {
+            if p + m.size as u64 == span_start {
+                span_start = p;
+            } else {
+                break;
             }
-            if !changed {
+        }
+        let mut span_end = ptr + map_len as u64;
+        for (&p, m) in mappings.range((std::ops::Bound::Excluded(ptr), std::ops::Bound::Unbounded))
+        {
+            if p == span_end {
+                span_end = p + m.size as u64;
+            } else {
                 break;
             }
         }
         if let Err(error) = driver.set_access(span_start, (span_end - span_start) as usize) {
-            // Roll back the new mapping and physical handle.
-            mappings.remove(&ptr);
-            let _ = driver.mem_unmap(ptr, map_len);
-            let _ = driver.mem_release(handle);
+            // Roll back the new mapping and physical handle. If unmap itself fails the
+            // mapping record stays so teardown can retry and no caller sees it as free.
+            match driver.mem_unmap(ptr, map_len) {
+                Ok(()) => {
+                    mappings.remove(&ptr);
+                    let _ = driver.mem_release(handle);
+                }
+                Err(_) => {
+                    // Leave the mapping tracked as still mapped at the VA range.
+                    if let Some(m) = mappings.get_mut(&ptr) {
+                        m.handle = handle;
+                    }
+                }
+            }
             return Err(error);
         }
         Ok(map_len)
     }
 
     /// Unmap one wholly free mapping starting at `ptr`; the stream is drained first.
-    fn unmap_mapping(&mut self, driver: &mut dyn Driver, ptr: u64) -> Result<usize> {
+    /// Returns the unmapped size and, if the physical handle release failed after the
+    /// VA range was already unmapped, that error so the caller can still update its
+    /// bookkeeping before reporting it.
+    fn unmap_mapping(
+        &mut self,
+        driver: &mut dyn Driver,
+        ptr: u64,
+    ) -> Result<(usize, Option<Error>)> {
         let Backing::Vmm { mappings } = &mut self.backing else {
             return Err(Error::invalid("unmap called on fallback backing"));
         };
         let Some(mapping) = mappings.get(&ptr).copied() else {
-            return Ok(0);
+            return Ok((0, None));
         };
         driver.stream_synchronize(self.stream)?;
         driver.mem_unmap(ptr, mapping.size)?;
         mappings.remove(&ptr);
-        driver.mem_release(mapping.handle)?;
-        Ok(mapping.size)
+        let release_error = driver.mem_release(mapping.handle).err();
+        Ok((mapping.size, release_error))
     }
 
     fn mappings(&self) -> Vec<(u64, usize)> {
@@ -568,7 +577,6 @@ struct State {
     segments: HashMap<SegmentId, Segment>,
     next_segment: SegmentId,
     allocated_blocks: HashMap<u64, BlockId>,
-    active_blocks: HashSet<BlockId>,
     events: BTreeMap<u64, VecDeque<(u64, BlockId)>>,
     event_pool: Vec<u64>,
     stats: CachingAllocatorStats,
@@ -586,7 +594,6 @@ impl State {
             segments: HashMap::new(),
             next_segment: 1,
             allocated_blocks: HashMap::new(),
-            active_blocks: HashSet::new(),
             events: BTreeMap::new(),
             event_pool: Vec::new(),
             stats: CachingAllocatorStats::default(),
@@ -644,11 +651,12 @@ impl State {
         }
         self.bm(id).next = after;
     }
-    fn round_size(size: usize) -> usize {
+    fn round_size(size: usize) -> Option<usize> {
         if size < K_MIN_BLOCK_SIZE {
-            K_MIN_BLOCK_SIZE
+            Some(K_MIN_BLOCK_SIZE)
         } else {
-            K_MIN_BLOCK_SIZE * size.div_ceil(K_MIN_BLOCK_SIZE)
+            size.div_ceil(K_MIN_BLOCK_SIZE)
+                .checked_mul(K_MIN_BLOCK_SIZE)
         }
     }
     fn get_pool(size: usize) -> usize {
@@ -663,8 +671,12 @@ impl State {
     }
 
     fn malloc(&mut self, orig_size: usize, stream: u64) -> Result<u64> {
+        let _ = self.retry_pending_frees();
         self.process_events()?;
-        let size = Self::round_size(orig_size);
+        let Some(size) = Self::round_size(orig_size) else {
+            self.stats.num_ooms += 1;
+            return Err(Error::OutOfMemory { bytes: orig_size });
+        };
         let pool = Self::get_pool(size);
         let mut params = AllocParams {
             stream,
@@ -686,18 +698,13 @@ impl State {
         }
         let block = params.block.expect("found");
         let split = self.should_split(block, params.size);
-        let block = self.alloc_found_block(&params, orig_size, split);
+        let block = self.alloc_found_block(&params, split);
         let ptr = self.b(block).ptr;
         self.allocated_blocks.insert(ptr, block);
         Ok(ptr)
     }
 
-    fn alloc_found_block(
-        &mut self,
-        params: &AllocParams,
-        orig_size: usize,
-        split_remainder: bool,
-    ) -> BlockId {
+    fn alloc_found_block(&mut self, params: &AllocParams, split_remainder: bool) -> BlockId {
         let size = params.size;
         let mut block = params.block.expect("found");
         if split_remainder {
@@ -722,15 +729,12 @@ impl State {
         }
         let b = self.bm(block);
         b.allocated = true;
-        b.requested_size = orig_size;
         let block_size = b.size as u64;
-        assert!(self.active_blocks.insert(block));
         self.stats.allocated_bytes += block_size;
         self.stats.active_bytes += block_size;
         block
     }
 
-    #[allow(clippy::absurd_extreme_comparisons)]
     fn get_free_block(&mut self, p: &mut AllocParams) -> bool {
         let search_key: SizeKey = (p.stream, p.size, -1, 0);
         let chosen = {
@@ -759,13 +763,6 @@ impl State {
             }
             cur
         };
-        let size = self.b(chosen).size;
-        if p.size < MAX_SPLIT_SIZE && size >= MAX_SPLIT_SIZE {
-            return false;
-        }
-        if p.size >= MAX_SPLIT_SIZE && size >= p.size.saturating_add(MAX_NON_SPLIT_ROUNDING_SIZE) {
-            return false;
-        }
         p.block = Some(chosen);
         self.erase_from_blocks(chosen);
         true
@@ -885,7 +882,7 @@ impl State {
         assert_eq!(self.b(target).ptr, map_ptr);
         assert_eq!(self.b(target).size, map_len);
         // The stream is synchronised inside unmap_mapping before unmapping.
-        let unmapped = {
+        let (unmapped, release_error) = {
             let seg = self.segments.get_mut(&seg_id).expect("live segment");
             seg.unmap_mapping(self.driver.as_mut(), map_ptr)?
         };
@@ -905,6 +902,9 @@ impl State {
         self.insert_unmapped(target);
         self.stats.reserved_bytes -= unmapped as u64;
         self.stats.num_device_free += 1;
+        if let Some(error) = release_error {
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -1163,7 +1163,6 @@ impl State {
         for candidate in [self.b(block).prev, self.b(block).next] {
             self.try_merge_blocks(block, candidate);
         }
-        self.active_blocks.remove(&block);
         self.insert_into_blocks(block);
         self.stats.active_bytes -= original_block_size;
     }
@@ -1256,6 +1255,27 @@ impl State {
         }
         Ok(())
     }
+    /// Retry event recording for blocks whose earlier `free` failed while recording a
+    /// foreign-stream event, so a transient driver error does not strand the block.
+    fn retry_pending_frees(&mut self) -> Result<()> {
+        let pending: Vec<BlockId> = self
+            .blocks
+            .iter()
+            .filter(|(_, b)| !b.allocated && b.event_count == 0 && !b.stream_uses.is_empty())
+            .map(|(&id, _)| id)
+            .collect();
+        for id in pending {
+            if self
+                .blocks
+                .get(&id)
+                .is_some_and(|b| b.event_count == 0 && !b.stream_uses.is_empty())
+            {
+                self.insert_events(id)?;
+            }
+        }
+        Ok(())
+    }
+
     fn process_events(&mut self) -> Result<()> {
         let streams: Vec<u64> = self.events.keys().copied().collect();
         for stream in streams {
@@ -1284,6 +1304,7 @@ impl State {
         }
     }
     fn synchronize_and_free_events(&mut self) -> Result<()> {
+        let _ = self.retry_pending_frees();
         self.stats.num_sync_all_streams += 1;
         let streams: Vec<u64> = self.events.keys().copied().collect();
         for stream in streams {
@@ -1422,6 +1443,22 @@ impl CachingAllocator {
     /// Driver errors while synchronising events, unmapping, or freeing.
     pub fn empty_cache(&self) -> Result<()> {
         self.lock().release_cached_blocks()
+    }
+
+    /// Release cached idle ranges/backing when current reserved memory exceeds `keep_bytes`.
+    ///
+    /// When reserved bytes are already at or below `keep_bytes` the cache is kept intact;
+    /// otherwise idle ranges are released whole (live blocks stay mapped).
+    ///
+    /// # Errors
+    ///
+    /// Driver errors while synchronising events, unmapping, or freeing.
+    pub fn trim_to(&self, keep_bytes: usize) -> Result<()> {
+        let mut state = self.lock();
+        if state.stats.reserved_bytes <= keep_bytes as u64 {
+            return Ok(());
+        }
+        state.release_cached_blocks()
     }
 
     /// Counters of this allocator.

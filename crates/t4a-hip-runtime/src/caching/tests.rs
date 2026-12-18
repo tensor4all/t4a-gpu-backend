@@ -21,6 +21,7 @@ struct Model {
     pending: HashMap<u64, u64>,
     fail_map: bool,
     fail_access: bool,
+    fail_release: bool,
     fail_event_on: Option<u64>,
 }
 
@@ -90,6 +91,11 @@ impl Driver for FakeDriver {
     }
     fn mem_release(&mut self, handle: u64) -> Result<()> {
         let mut m = self.m();
+        if m.fail_release {
+            m.fail_release = false;
+            m.log.push("release_fail".into());
+            return Err(Error::invalid("injected release failure"));
+        }
         let bytes = m.handles.remove(&handle).expect("live handle");
         m.physical -= bytes;
         m.log.push("release".into());
@@ -408,4 +414,66 @@ fn foreign_stream_event_record_failure_keeps_block_out_of_cache() {
     assert_eq!(q, neighbor);
     let r = a.malloc(4096, 1).unwrap();
     assert_ne!(r, p);
+}
+
+#[test]
+fn unrepresentable_rounded_size_is_out_of_memory_not_overflow() {
+    let (a, _) = vmm(64 * MIB, 64 * MIB);
+    let _warm = a.malloc(4096, 1).unwrap();
+    match a.malloc(usize::MAX, 1) {
+        Err(Error::OutOfMemory { bytes }) => assert_eq!(bytes, usize::MAX),
+        other => panic!("expected OutOfMemory, got {other:?}"),
+    }
+    assert_eq!(a.stats().num_ooms, 1);
+    // The warmed allocator remains coherent.
+    a.free_ptr(_warm).unwrap();
+    let _ = a.malloc(4096, 1).unwrap();
+}
+
+#[test]
+fn release_failure_after_unmap_leaves_state_coherent_for_remap() {
+    let (a, d) = vmm(64 * MIB, 64 * MIB);
+    let p = a.malloc(4096, 1).unwrap();
+    a.free_ptr(p).unwrap();
+    d.m().fail_release = true;
+    assert!(a.empty_cache().is_err());
+    // The mapping was unmapped and the block is tracked as unmapped, not as reusable
+    // mapped free memory.
+    assert_eq!(a.stats().reserved_bytes, 0);
+    let q = a.malloc(4096, 1).unwrap();
+    assert_eq!(q, p);
+    a.free_ptr(q).unwrap();
+    a.empty_cache().unwrap();
+    assert_eq!(a.stats().reserved_bytes, 0);
+}
+
+#[test]
+fn failed_event_record_recovers_after_driver_accepts_events_again() {
+    let (a, d) = vmm(64 * MIB, 64 * MIB);
+    let p = a.malloc(4096, 1).unwrap();
+    a.record_stream(p, 9).unwrap();
+    d.m().fail_event_on = Some(9);
+    assert!(a.free_ptr(p).is_err());
+    assert_eq!(a.stats().active_bytes, 4096);
+    d.m().fail_event_on = None;
+    // A later malloc retries the pending retirement event; the block returns only once
+    // that event completes.
+    let q = a.malloc(4096, 1).unwrap();
+    assert_ne!(q, p);
+    a.free_ptr(q).unwrap();
+    d.complete_stream(9);
+    let r = a.malloc(4096, 1).unwrap();
+    assert_eq!(r, p);
+}
+
+#[test]
+fn trim_to_keeps_cache_below_threshold_and_releases_above() {
+    let (a, _) = vmm(64 * MIB, 64 * MIB);
+    let p = a.malloc(4096, 1).unwrap();
+    a.free_ptr(p).unwrap();
+    let reserved = a.stats().reserved_bytes;
+    a.trim_to((reserved + 4096) as usize).unwrap();
+    assert_eq!(a.stats().reserved_bytes, reserved);
+    a.trim_to((reserved - 1) as usize).unwrap();
+    assert_eq!(a.stats().reserved_bytes, 0);
 }
