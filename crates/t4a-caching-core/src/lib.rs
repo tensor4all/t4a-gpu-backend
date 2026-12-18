@@ -818,8 +818,7 @@ impl BlockCore {
             self.retry_pending_frees(events)?;
             let streams: Vec<u64> = self.events.keys().copied().collect();
             for stream in streams {
-                while let Some(&(event, block)) = self.events.get(&stream).and_then(|q| q.front())
-                {
+                while let Some(&(event, block)) = self.events.get(&stream).and_then(|q| q.front()) {
                     events.event_synchronize(event)?;
                     self.retire_event(stream, event, block);
                 }

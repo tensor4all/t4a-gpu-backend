@@ -136,6 +136,7 @@ name = "t4a-cuda-runtime"
 version = "0.1.2"
 dependencies = [
  "cudarc",
+ "t4a-caching-core",
  "thiserror",
 ]
 
@@ -155,6 +156,7 @@ version = "0.1.0"
 dependencies = [
  "cudarc",
  "libc",
+ "t4a-caching-core",
  "t4a-hip-sys",
  "thiserror",
 ]

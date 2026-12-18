@@ -152,10 +152,10 @@ fn allocator(total: usize, cap: usize) -> (CachingAllocator, FakeDriver) {
 
 fn free_blocks(a: &CachingAllocator, pool: usize) -> Vec<(u64, usize)> {
     let state = a.lock();
-    state.pools[pool]
+    state.core.pools[pool]
         .blocks
         .values()
-        .map(|&id| (state.b(id).ptr, state.b(id).size))
+        .map(|&id| (state.core.b(id).ptr, state.core.b(id).size))
         .collect()
 }
 
@@ -825,7 +825,6 @@ fn fallback_trace_line_reports_the_pool_free_blocks_of_an_eight_gib_miss() {
         stream: 1,
         size: 8 * GIB,
         pool: LARGE,
-        alloc_size: 8 * GIB,
         block: None,
     };
     let line = state.fallback_trace_line(8 * GIB, &params, "initial");
