@@ -4,11 +4,9 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use t4a_hip_sys::{
-    HipMemPool, HipStream, HipTable, MemPoolProps, HIP_MEM_POOL_ATTR_RESERVED_MEM_CURRENT,
-    HIP_MEM_POOL_ATTR_USED_MEM_CURRENT, HIP_STREAM_NON_BLOCKING,
-};
+use t4a_hip_sys::{HipStream, HipTable, HIP_STREAM_NON_BLOCKING};
 
+use crate::caching::CachingAllocator;
 use crate::device::check;
 use crate::error::Result;
 
@@ -23,7 +21,7 @@ pub(crate) struct Domain {
     hip: &'static HipTable,
     ordinal: i32,
     stream: HipStream,
-    pool: HipMemPool,
+    allocator: Arc<CachingAllocator>,
     id: u64,
 }
 
@@ -34,7 +32,11 @@ unsafe impl Send for Domain {}
 unsafe impl Sync for Domain {}
 
 impl Domain {
-    pub(crate) fn create(hip: &'static HipTable, ordinal: i32) -> Result<Arc<Domain>> {
+    pub(crate) fn create(
+        hip: &'static HipTable,
+        ordinal: i32,
+        allocator: Arc<CachingAllocator>,
+    ) -> Result<Arc<Domain>> {
         // SAFETY: `ordinal` was validated by the caller against the device count.
         check(hip, "hipSetDevice", unsafe { (hip.set_device)(ordinal) })?;
         let mut stream: HipStream = std::ptr::null_mut();
@@ -42,22 +44,11 @@ impl Domain {
         check(hip, "hipStreamCreateWithFlags", unsafe {
             (hip.stream_create_with_flags)(&mut stream, HIP_STREAM_NON_BLOCKING)
         })?;
-        let props = MemPoolProps::device(ordinal);
-        let mut pool: HipMemPool = std::ptr::null_mut();
-        // SAFETY: `pool` is writable and `props` is a fully initialised structure.
-        let created = check(hip, "hipMemPoolCreate", unsafe {
-            (hip.mem_pool_create)(&mut pool, &props)
-        });
-        if let Err(error) = created {
-            // SAFETY: the stream was created above and has no work.
-            unsafe { (hip.stream_destroy)(stream) };
-            return Err(error);
-        }
         Ok(Arc::new(Domain {
             hip,
             ordinal,
             stream,
-            pool,
+            allocator,
             id: NEXT_DOMAIN.fetch_add(1, Ordering::Relaxed),
         }))
     }
@@ -86,28 +77,14 @@ impl Domain {
         })
     }
 
-    /// Stream-ordered allocation from this domain's own pool.
+    /// Stream-ordered allocation from the runtime's caching allocator.
     pub(crate) fn allocate(&self, bytes: usize) -> Result<*mut c_void> {
         if bytes == 0 {
             return Ok(std::ptr::null_mut());
         }
         self.activate()?;
-        let mut pointer: *mut c_void = std::ptr::null_mut();
-        // SAFETY: `pointer` is writable, and the pool and stream belong to this domain.
-        check(self.hip, "hipMallocFromPoolAsync", unsafe {
-            (self.hip.malloc_from_pool_async)(&mut pointer, bytes, self.pool, self.stream)
-        })?;
-        Ok(pointer)
-    }
-
-    /// Stream-ordered free, queued after every use already on the stream.
-    fn free(&self, pointer: *mut c_void) {
-        if pointer.is_null() || self.activate().is_err() {
-            return;
-        }
-        // SAFETY: `pointer` came from this domain's pool and is freed exactly once, on
-        // the stream every use of it was ordered on.
-        unsafe { (self.hip.free_async)(pointer, self.stream) };
+        let ptr = self.allocator.malloc(bytes, self.stream as usize as u64)?;
+        Ok(ptr as usize as *mut c_void)
     }
 
     pub(crate) fn synchronize(&self) -> Result<()> {
@@ -118,43 +95,33 @@ impl Domain {
         })
     }
 
-    pub(crate) fn pool_attribute(&self, attribute: i32) -> Result<u64> {
-        self.activate()?;
-        let mut value = 0u64;
-        // SAFETY: both attributes this crate reads are `uint64_t`.
-        check(self.hip, "hipMemPoolGetAttribute", unsafe {
-            (self.hip.mem_pool_get_attribute)(self.pool, attribute, (&mut value as *mut u64).cast())
-        })?;
-        Ok(value)
-    }
-
     pub(crate) fn pool_stats(&self) -> Result<PoolStats> {
+        let stats = self.allocator.stats();
         Ok(PoolStats {
-            used_bytes: self.pool_attribute(HIP_MEM_POOL_ATTR_USED_MEM_CURRENT)?,
-            reserved_bytes: self.pool_attribute(HIP_MEM_POOL_ATTR_RESERVED_MEM_CURRENT)?,
+            used_bytes: stats.allocated_bytes,
+            reserved_bytes: stats.reserved_bytes,
         })
     }
 
-    pub(crate) fn trim(&self, keep_bytes: usize) -> Result<()> {
-        self.activate()?;
-        // SAFETY: the pool belongs to this domain.
-        check(self.hip, "hipMemPoolTrimTo", unsafe {
-            (self.hip.mem_pool_trim_to)(self.pool, keep_bytes)
-        })
+    pub(crate) fn trim(&self, _keep_bytes: usize) -> Result<()> {
+        self.allocator.empty_cache()
     }
 }
 
 impl Drop for Domain {
     fn drop(&mut self) {
-        // Best effort: no buffer is left (each holds the domain), so after the stream
-        // drains every queued free has run and the pool is empty.
+        // Best effort: no buffer is left (each holds the domain); drain the stream so
+        // every queued use has finished before its cached ranges are released.
         if self.activate().is_err() {
             return;
         }
-        // SAFETY: the handles belong to this domain and nothing else refers to them.
+        // SAFETY: the stream belongs to this domain and nothing else refers to it.
         unsafe {
             (self.hip.stream_synchronize)(self.stream);
-            (self.hip.mem_pool_destroy)(self.pool);
+        }
+        self.allocator.close();
+        // SAFETY: the stream belongs to this domain and has drained.
+        unsafe {
             (self.hip.stream_destroy)(self.stream);
         }
     }
@@ -183,7 +150,9 @@ unsafe impl Sync for Allocation {}
 
 impl Drop for Allocation {
     fn drop(&mut self) {
-        self.domain.free(self.pointer);
+        if !self.pointer.is_null() {
+            let _ = self.domain.allocator.free_ptr(self.pointer as usize as u64);
+        }
     }
 }
 

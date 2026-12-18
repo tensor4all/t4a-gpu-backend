@@ -43,11 +43,16 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![deny(missing_docs)]
 
+mod caching;
 mod device;
 mod error;
 mod memory;
 mod runtime;
 
+pub use caching::{
+    AllocatorBacking, AllocatorMode, CachingAllocator, CachingAllocatorStats, K_MIN_BLOCK_SIZE,
+    K_MIN_LARGE_ALLOC, K_ROUND_LARGE, K_SMALL_BUFFER, K_SMALL_SIZE, LARGE_SEGMENT_SIZE,
+};
 pub use device::{device_count, device_info, probe, DeviceInfo};
 pub use error::{Error, Result};
 pub use memory::{Buffer, PoolStats};

@@ -23,9 +23,23 @@ pub type HipError = i32;
 pub type HipStream = *mut c_void;
 /// `hipMemPool_t`.
 pub type HipMemPool = *mut c_void;
+/// `hipEvent_t`.
+pub type HipEvent = *mut c_void;
+/// `hipMemGenericAllocationHandle_t`.
+pub type HipMemGenericAllocationHandle = *mut c_void;
 
 /// `hipSuccess`.
 pub const HIP_SUCCESS: HipError = 0;
+/// `hipErrorOutOfMemory`.
+pub const HIP_ERROR_OUT_OF_MEMORY: HipError = 2;
+/// `hipErrorNoDevice`.
+pub const HIP_ERROR_NO_DEVICE: HipError = 100;
+/// `hipErrorNotReady`: `hipEventQuery` before the recorded work completed.
+pub const HIP_ERROR_NOT_READY: HipError = 600;
+/// `hipErrorNotSupported`.
+pub const HIP_ERROR_NOT_SUPPORTED: HipError = 801;
+/// `hipEventDisableTiming`.
+pub const HIP_EVENT_DISABLE_TIMING: u32 = 2;
 /// `hipStreamNonBlocking`.
 pub const HIP_STREAM_NON_BLOCKING: u32 = 1;
 /// `hipMemcpyHostToDevice`.
@@ -38,6 +52,12 @@ pub const HIP_MEM_ALLOCATION_TYPE_PINNED: i32 = 1;
 pub const HIP_MEM_HANDLE_TYPE_NONE: i32 = 0;
 /// `hipMemLocationTypeDevice`.
 pub const HIP_MEM_LOCATION_TYPE_DEVICE: i32 = 1;
+/// `hipMemAccessFlagsProtReadWrite`.
+pub const HIP_MEM_ACCESS_FLAGS_PROT_READ_WRITE: i32 = 3;
+/// `hipMemAllocationGranularityMinimum`.
+pub const HIP_MEM_ALLOCATION_GRANULARITY_MINIMUM: i32 = 0;
+/// `hipDeviceAttributeVirtualMemoryManagementSupported`.
+pub const HIP_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED: i32 = 89;
 /// `hipMemPoolAttrReservedMemCurrent` (a `u64`).
 pub const HIP_MEM_POOL_ATTR_RESERVED_MEM_CURRENT: i32 = 5;
 /// `hipMemPoolAttrUsedMemCurrent` (a `u64`).
@@ -202,8 +222,52 @@ impl DevicePropR0600 {
     }
 }
 
+/// `hipMemAllocationProp` for the virtual memory management API.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct MemAllocationProp {
+    /// `hipMemAllocationType`.
+    pub alloc_type: i32,
+    /// `hipMemAllocationHandleType`.
+    pub requested_handle_type: i32,
+    /// Device where the memory lives.
+    pub location: MemLocation,
+    /// Windows security metadata; null on Linux.
+    pub win32_handle_metadata: *mut c_void,
+    /// `allocFlags` (`compressionType`, `gpuDirectRDMACapable`, `usage`).
+    pub alloc_flags: [u8; 4],
+}
+
+impl MemAllocationProp {
+    /// Properties of pinned device memory on `ordinal` without handle export.
+    pub fn device(ordinal: i32) -> MemAllocationProp {
+        MemAllocationProp {
+            alloc_type: HIP_MEM_ALLOCATION_TYPE_PINNED,
+            requested_handle_type: HIP_MEM_HANDLE_TYPE_NONE,
+            location: MemLocation {
+                kind: HIP_MEM_LOCATION_TYPE_DEVICE,
+                id: ordinal,
+            },
+            win32_handle_metadata: std::ptr::null_mut(),
+            alloc_flags: [0; 4],
+        }
+    }
+}
+
+/// `hipMemAccessDesc`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct MemAccessDesc {
+    /// Location whose access changes.
+    pub location: MemLocation,
+    /// `hipMemAccessFlags`.
+    pub flags: i32,
+}
+
 const _: () = assert!(std::mem::size_of::<MemLocation>() == 8);
 const _: () = assert!(std::mem::size_of::<MemPoolProps>() == 88);
+const _: () = assert!(std::mem::size_of::<MemAllocationProp>() == 32);
+const _: () = assert!(std::mem::size_of::<MemAccessDesc>() == 12);
 const _: () = assert!(std::mem::size_of::<PointerAttributes>() == 32);
 const _: () = assert!(std::mem::size_of::<DevicePropR0600>() == DevicePropR0600::SIZE);
 
@@ -230,6 +294,21 @@ pub struct HipTable {
     pub mem_pool_destroy: unsafe extern "C" fn(HipMemPool) -> HipError,
     pub mem_pool_get_attribute: unsafe extern "C" fn(HipMemPool, i32, *mut c_void) -> HipError,
     pub mem_pool_trim_to: unsafe extern "C" fn(HipMemPool, usize) -> HipError,
+    pub malloc: unsafe extern "C" fn(*mut *mut c_void, usize) -> HipError,
+    pub free: unsafe extern "C" fn(*mut c_void) -> HipError,
+    pub event_create_with_flags: unsafe extern "C" fn(*mut HipEvent, u32) -> HipError,
+    pub event_record: unsafe extern "C" fn(HipEvent, HipStream) -> HipError,
+    pub event_query: unsafe extern "C" fn(HipEvent) -> HipError,
+    pub event_synchronize: unsafe extern "C" fn(HipEvent) -> HipError,
+    pub event_destroy: unsafe extern "C" fn(HipEvent) -> HipError,
+    pub mem_address_reserve: Option<MemAddressReserveFn>,
+    pub mem_address_free: Option<MemAddressFreeFn>,
+    pub mem_create: Option<MemCreateFn>,
+    pub mem_release: Option<MemReleaseFn>,
+    pub mem_map: Option<MemMapFn>,
+    pub mem_unmap: Option<MemUnmapFn>,
+    pub mem_set_access: Option<MemSetAccessFn>,
+    pub mem_get_allocation_granularity: Option<MemGetAllocationGranularityFn>,
     pub malloc_from_pool_async:
         unsafe extern "C" fn(*mut *mut c_void, usize, HipMemPool, HipStream) -> HipError,
     pub free_async: unsafe extern "C" fn(*mut c_void, HipStream) -> HipError,
@@ -260,6 +339,32 @@ pub type ModuleLaunchKernelFn = unsafe extern "C" fn(
     *mut *mut c_void,
     *mut *mut c_void,
 ) -> HipError;
+
+/// `hipMemAddressReserve`.
+pub type MemAddressReserveFn =
+    unsafe extern "C" fn(*mut *mut c_void, usize, usize, *mut c_void, u64) -> HipError;
+/// `hipMemAddressFree`.
+pub type MemAddressFreeFn = unsafe extern "C" fn(*mut c_void, usize) -> HipError;
+/// `hipMemCreate`.
+pub type MemCreateFn = unsafe extern "C" fn(
+    *mut HipMemGenericAllocationHandle,
+    usize,
+    *const MemAllocationProp,
+    u64,
+) -> HipError;
+/// `hipMemRelease`.
+pub type MemReleaseFn = unsafe extern "C" fn(HipMemGenericAllocationHandle) -> HipError;
+/// `hipMemMap`.
+pub type MemMapFn =
+    unsafe extern "C" fn(*mut c_void, usize, usize, HipMemGenericAllocationHandle, u64) -> HipError;
+/// `hipMemUnmap`.
+pub type MemUnmapFn = unsafe extern "C" fn(*mut c_void, usize) -> HipError;
+/// `hipMemSetAccess`.
+pub type MemSetAccessFn =
+    unsafe extern "C" fn(*mut c_void, usize, *const MemAccessDesc, usize) -> HipError;
+/// `hipMemGetAllocationGranularity`.
+pub type MemGetAllocationGranularityFn =
+    unsafe extern "C" fn(*mut usize, *const MemAllocationProp, i32) -> HipError;
 
 static HIP: OnceLock<Result<HipTable>> = OnceLock::new();
 
@@ -306,6 +411,27 @@ impl HipTable {
                     mem_pool_destroy: library.function(b"hipMemPoolDestroy\0")?,
                     mem_pool_get_attribute: library.function(b"hipMemPoolGetAttribute\0")?,
                     mem_pool_trim_to: library.function(b"hipMemPoolTrimTo\0")?,
+                    malloc: library.function(b"hipMalloc\0")?,
+                    free: library.function(b"hipFree\0")?,
+                    event_create_with_flags: library.function(b"hipEventCreateWithFlags\0")?,
+                    event_record: library.function(b"hipEventRecord\0")?,
+                    event_query: library.function(b"hipEventQuery\0")?,
+                    event_synchronize: library.function(b"hipEventSynchronize\0")?,
+                    event_destroy: library.function(b"hipEventDestroy\0")?,
+                    mem_address_reserve: library
+                        .optional_function::<MemAddressReserveFn>(b"hipMemAddressReserve\0"),
+                    mem_address_free: library
+                        .optional_function::<MemAddressFreeFn>(b"hipMemAddressFree\0"),
+                    mem_create: library.optional_function::<MemCreateFn>(b"hipMemCreate\0"),
+                    mem_release: library.optional_function::<MemReleaseFn>(b"hipMemRelease\0"),
+                    mem_map: library.optional_function::<MemMapFn>(b"hipMemMap\0"),
+                    mem_unmap: library.optional_function::<MemUnmapFn>(b"hipMemUnmap\0"),
+                    mem_set_access: library
+                        .optional_function::<MemSetAccessFn>(b"hipMemSetAccess\0"),
+                    mem_get_allocation_granularity: library
+                        .optional_function::<MemGetAllocationGranularityFn>(
+                            b"hipMemGetAllocationGranularity\0",
+                        ),
                     malloc_from_pool_async: library.function(b"hipMallocFromPoolAsync\0")?,
                     free_async: library.function(b"hipFreeAsync\0")?,
                     memcpy_async: library.function(b"hipMemcpyAsync\0")?,

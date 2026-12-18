@@ -11,6 +11,7 @@ use t4a_hip_sys::{
     HIP_MEMORY_TYPE_UNREGISTERED,
 };
 
+use crate::caching::{AllocatorMode, CachingAllocator};
 use crate::device::{check, device_info, DeviceInfo};
 use crate::error::{Error, Result};
 use crate::memory::{Buffer, Domain, PoolStats};
@@ -113,19 +114,43 @@ impl Runtime {
     /// `HSA_OVERRIDE_GFX_VERSION`, [`Error::InvalidDevice`] for an unknown ordinal, [`Error::Unsupported`] when the device has no memory pools, and
     /// [`Error::Hip`] for a failing HIP call.
     pub fn open(ordinal: usize) -> Result<Runtime> {
+        let mode = allocator_mode_from_env()?;
+        Runtime::open_with_mode(ordinal, mode)
+    }
+
+    /// Open `ordinal` with an explicit allocator backing selection.
+    ///
+    /// # Errors
+    ///
+    /// As [`Runtime::open`], plus [`Error::Unsupported`] when
+    /// [`AllocatorMode::Vmm`] is requested on a device without VMM.
+    pub fn open_with_mode(ordinal: usize, mode: AllocatorMode) -> Result<Runtime> {
+        let allocator = CachingAllocator::open(ordinal, mode)?;
+        Runtime::open_with_allocator(ordinal, allocator)
+    }
+
+    /// Open `ordinal` sharing an existing caching allocator (for multiple streams on
+    /// one device).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidDevice`] for an unknown ordinal, [`Error::InvalidArgument`]
+    /// when the allocator belongs to another ordinal, and HIP open errors.
+    pub fn open_with_allocator(
+        ordinal: usize,
+        allocator: Arc<CachingAllocator>,
+    ) -> Result<Runtime> {
         let hip = HipTable::load()?;
         let device = device_info(ordinal)?;
-        if !device.memory_pools {
-            return Err(Error::Unsupported {
-                detail: format!(
-                    "device {ordinal} ({}) has no stream-ordered memory pools",
-                    device.gcn_arch_name
-                ),
-            });
+        if allocator.ordinal() != ordinal {
+            return Err(Error::invalid(format!(
+                "allocator belongs to device {}, not {ordinal}",
+                allocator.ordinal()
+            )));
         }
-        let ordinal =
+        let ordinal_i32 =
             i32::try_from(ordinal).map_err(|_| Error::InvalidDevice { ordinal, count: 0 })?;
-        let domain = Domain::create(hip, ordinal)?;
+        let domain = Domain::create(hip, ordinal_i32, allocator)?;
         Ok(Runtime {
             domain,
             device,
@@ -309,6 +334,23 @@ impl Drop for Runtime {
     fn drop(&mut self) {
         // Best effort; buffers still alive keep the stream and pool alive.
         let _ = self.domain.synchronize();
+    }
+}
+
+/// Parse `TENFERRO_HIP_ALLOCATOR` (`None`/empty/`auto` => automatic VMM-or-fallback,
+/// `vmm` => require VMM, `fallback` => synchronous `hipMalloc`/`hipFree`).
+fn allocator_mode_from_env() -> Result<AllocatorMode> {
+    match std::env::var_os("TENFERRO_HIP_ALLOCATOR") {
+        None => Ok(AllocatorMode::Auto),
+        Some(raw) => match raw.to_str().map(str::trim) {
+            Some("") => Ok(AllocatorMode::Auto),
+            Some(v) if v.eq_ignore_ascii_case("auto") => Ok(AllocatorMode::Auto),
+            Some(v) if v.eq_ignore_ascii_case("vmm") => Ok(AllocatorMode::Vmm),
+            Some(v) if v.eq_ignore_ascii_case("fallback") => Ok(AllocatorMode::Fallback),
+            _ => Err(Error::invalid(format!(
+                "invalid TENFERRO_HIP_ALLOCATOR value {raw:?}; accepted values are vmm, fallback, auto"
+            ))),
+        },
     }
 }
 
