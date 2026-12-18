@@ -121,8 +121,8 @@ impl Backend for TestBackend {
     fn out_of_memory(bytes: usize) -> TestError {
         TestError::Oom(bytes)
     }
-    fn segment_base(&self, segment: SegmentId) -> Option<(u64, usize)> {
-        self.segments.get(&segment).copied()
+    fn segment_base(&self, segment: SegmentId) -> Option<u64> {
+        self.segments.get(&segment).map(|&(base, _)| base)
     }
     fn emit_trace_line(&self, line: &str) {
         self.trace_lines.borrow_mut().push(line.to_string());
@@ -274,6 +274,15 @@ fn trace_blocks_prints_request_path_and_free_blocks_only_when_set() {
     let lines = be.trace_lines.borrow().clone();
     assert_eq!(lines.len(), 1);
     assert!(lines[0].contains("path=new_segment"), "{}", lines[0]);
+
+    be.trace_lines.borrow_mut().clear();
+    assert_eq!(
+        malloc(&mut core, &mut be, 1 << 40, 3),
+        Err(TestError::Oom(1 << 40))
+    );
+    let lines = be.trace_lines.borrow().clone();
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].contains("path=oom_after_retry"), "{}", lines[0]);
 
     drop(guard);
     be.trace_lines.borrow_mut().clear();

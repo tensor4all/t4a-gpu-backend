@@ -842,27 +842,11 @@ fn fallback_trace_line_reports_the_pool_free_blocks_of_an_eight_gib_miss() {
 }
 
 #[test]
-fn trace_blocks_line_reports_segment_id_and_offset() {
+fn segment_base_returns_the_segment_start_for_trace_blocks() {
     let (a, _) = allocator(64 * MIB, 64 * MIB);
     let p = a.malloc(3 * MIB, 1).unwrap();
-    let _q = a.malloc(2 * MIB, 1).unwrap();
-    a.free_ptr(p).unwrap();
     let state = a.lock();
-    let free = t4a_caching_core::snapshot_free_blocks(&state.core, LARGE);
-    let params = AllocParams {
-        stream: 1,
-        size: 2 * MIB,
-        pool: LARGE,
-        block: None,
-    };
-    let line =
-        t4a_caching_core::format_trace_blocks_line(2 * MIB, &params, "reuse", &free, |seg| {
-            state.backend.segment_base(seg)
-        });
-    assert!(line.contains("pool=large"), "{line}");
-    assert!(line.contains("path=reuse"), "{line}");
-    assert!(
-        line.contains(&format!("(stream=1,size={},seg=1,off=0)", 3 * MIB)),
-        "{line}"
-    );
+    let base = state.backend.segment_base(1).expect("segment 1");
+    assert_eq!(base, p);
+    assert_eq!(state.backend.segment_base(99), None);
 }
