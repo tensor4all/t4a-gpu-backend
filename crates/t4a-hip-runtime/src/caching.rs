@@ -123,6 +123,11 @@ impl HipDriver {
             (hip.set_device)(ordinal_i32)
         })?;
         let mut supported = 0i32;
+        // SAFETY: `device_get_attribute` is `hipDeviceGetAttribute` from the loaded HIP
+        // runtime (signature `(int*, hipDeviceAttribute_t, int)`). `&mut supported` is a
+        // valid, aligned, writable `i32` that outlives the call and is the only output the
+        // runtime writes; the attribute is a plain enum value and `ordinal_i32` was
+        // validated by `device_info` above and made current by `hipSetDevice`.
         let attr = check(hip, "hipDeviceGetAttribute", unsafe {
             (hip.device_get_attribute)(
                 &mut supported,
@@ -158,6 +163,13 @@ impl HipDriver {
             let f = hip
                 .mem_get_allocation_granularity
                 .expect("VMM symbols checked above");
+            // SAFETY: `f` is `hipMemGetAllocationGranularity` resolved from the loaded HIP
+            // runtime (`(size_t*, const hipMemAllocationProp*, hipMemAllocationGranularity_flags)`).
+            // `&mut g` is a valid, aligned, writable `usize` (= `size_t`) that outlives the
+            // call and is the only output. `prop` is a fully initialised `#[repr(C)]`
+            // `MemAllocationProp` (layout asserted in t4a-hip-sys) living on this stack
+            // frame for the whole call; the runtime only reads it. The device named in
+            // `prop` is the validated, current ordinal.
             check(hip, "hipMemGetAllocationGranularity", unsafe {
                 f(
                     &mut g,
