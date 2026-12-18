@@ -111,6 +111,18 @@ pub(crate) trait Driver: Send {
 /// `hipErrorInvalidValue`: what a runtime that predates an attribute returns for it.
 const HIP_ERROR_INVALID_VALUE: i32 = 1;
 
+/// Whether `hipDeviceGetAttribute(VMM)` answered that the capability itself is unknown or
+/// unsupported, rather than failing.
+fn attribute_code_is_unsupported(code: i32) -> bool {
+    code == HIP_ERROR_NOT_SUPPORTED || code == HIP_ERROR_INVALID_VALUE
+}
+
+/// Whether `hipMemGetAllocationGranularity` answered that VMM is unsupported, rather than
+/// failing.
+fn granularity_code_is_unsupported(code: i32) -> bool {
+    code == HIP_ERROR_NOT_SUPPORTED
+}
+
 /// Outcome of one VMM capability query that did not fail.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Capability<T> {
@@ -210,7 +222,7 @@ impl VmmProbe for HipProbe {
                 self.ordinal,
             )
         };
-        if code == HIP_ERROR_NOT_SUPPORTED || code == HIP_ERROR_INVALID_VALUE {
+        if attribute_code_is_unsupported(code) {
             let error =
                 check(self.hip, "hipDeviceGetAttribute(VMM)", code).expect_err("non-success code");
             return Ok(Capability::Unsupported(error.to_string()));
@@ -240,7 +252,7 @@ impl VmmProbe for HipProbe {
                 HIP_MEM_ALLOCATION_GRANULARITY_MINIMUM,
             )
         };
-        if code == HIP_ERROR_NOT_SUPPORTED {
+        if granularity_code_is_unsupported(code) {
             let error = check(self.hip, "hipMemGetAllocationGranularity", code)
                 .expect_err("non-success code");
             return Ok(Capability::Unsupported(error.to_string()));

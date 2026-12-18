@@ -25,6 +25,14 @@ struct Model {
     fail_release: bool,
     fail_unmap: bool,
     fail_event_on: Option<u64>,
+    /// Number of `hipFree` calls still to fail.
+    fail_free: usize,
+    /// Number of `hipMemAddressFree` calls still to fail.
+    fail_address_free: usize,
+    /// Stream whose synchronisation fails.
+    fail_sync_on: Option<u64>,
+    /// Live virtual reservations.
+    reserved: HashSet<u64>,
 }
 
 #[derive(Clone)]
@@ -72,10 +80,21 @@ impl Driver for FakeDriver {
         let ptr = m.next_va;
         m.next_va += (bytes as u64).next_multiple_of(1 << 30) + (1 << 30);
         m.log.push(format!("reserve {bytes}"));
+        m.reserved.insert(ptr);
         Ok(ptr)
     }
     fn address_free(&mut self, ptr: u64, bytes: usize) -> Result<()> {
-        self.m().log.push(format!("address_free {ptr:#x} {bytes}"));
+        let mut m = self.m();
+        if m.fail_address_free > 0 {
+            m.fail_address_free -= 1;
+            m.log.push("address_free_fail".into());
+            return Err(Error::invalid("injected address free failure"));
+        }
+        assert!(
+            m.reserved.remove(&ptr),
+            "address_free of an unreserved range"
+        );
+        m.log.push(format!("address_free {ptr:#x} {bytes}"));
         Ok(())
     }
     fn mem_create(&mut self, bytes: usize) -> Result<Option<u64>> {
@@ -150,12 +169,21 @@ impl Driver for FakeDriver {
     }
     fn free(&mut self, _ptr: u64, bytes: usize) -> Result<()> {
         let mut m = self.m();
+        if m.fail_free > 0 {
+            m.fail_free -= 1;
+            m.log.push("free_fail".into());
+            return Err(Error::invalid("injected free failure"));
+        }
         m.physical -= bytes;
         m.log.push(format!("free {bytes}"));
         Ok(())
     }
     fn stream_synchronize(&mut self, stream: u64) -> Result<()> {
         let mut m = self.m();
+        if m.fail_sync_on == Some(stream) {
+            m.log.push(format!("stream_sync_fail {stream}"));
+            return Err(Error::invalid("injected stream sync failure"));
+        }
         m.pending.retain(|_, s| *s != stream);
         m.log.push(format!("stream_sync {stream}"));
         Ok(())
@@ -529,4 +557,277 @@ fn partial_event_record_failure_is_retried_during_cache_release() {
     a.empty_cache().unwrap();
     assert_eq!(a.stats().active_bytes, 0);
     assert_eq!(a.stats().reserved_bytes, 0);
+}
+
+#[test]
+fn failed_hipfree_keeps_the_segment_and_is_retried() {
+    let (a, d) = fallback(64 * MIB, 64 * MIB);
+    let p = a.malloc(4096, 1).unwrap();
+    a.free_ptr(p).unwrap();
+    d.m().fail_free = 1;
+    assert!(a.empty_cache().is_err());
+    // The backing is still allocated, accounted and recorded for the retry.
+    assert_eq!(d.m().physical, 4096);
+    assert_eq!(a.stats().segments, 1);
+    assert_eq!(a.stats().reserved_bytes, 4096);
+    // It is no longer handed out: a new request gets fresh backing.
+    let q = a.malloc(4096, 1).unwrap();
+    assert_ne!(q, p);
+    a.free_ptr(q).unwrap();
+    d.logs();
+    a.empty_cache().unwrap();
+    let log = d.logs();
+    assert_eq!(
+        log.iter().filter(|l| *l == "free 4096").count(),
+        2,
+        "{log:?}"
+    );
+    assert_eq!(d.m().physical, 0);
+    assert_eq!(a.stats().segments, 0);
+    assert_eq!(a.stats().reserved_bytes, 0);
+}
+
+#[test]
+fn failed_address_free_keeps_the_reservation_and_is_retried() {
+    let (a, d) = vmm(64 * MIB, 64 * MIB);
+    let p = a.malloc(4096, 1).unwrap();
+    a.free_ptr(p).unwrap();
+    d.m().fail_address_free = 1;
+    assert!(a.empty_cache().is_err());
+    // Physical memory went back; the virtual range is still reserved and recorded.
+    assert_eq!(d.m().physical, 0);
+    assert_eq!(d.m().reserved.len(), 1);
+    assert_eq!(a.stats().reserved_bytes, 0);
+    assert_eq!(a.stats().segments, 1);
+    a.empty_cache().unwrap();
+    assert!(d.m().reserved.is_empty());
+    assert_eq!(a.stats().segments, 0);
+}
+
+#[test]
+fn quarantined_mapping_of_a_fresh_segment_is_released_by_cache_release() {
+    let (a, d) = vmm(64 * MIB, 64 * MIB);
+    d.m().fail_access = true;
+    d.m().fail_unmap = true;
+    assert!(a.malloc(4096, 1).is_err());
+    // The lingering mapping keeps its segment and its accounting.
+    assert_eq!(d.m().physical, 4096);
+    assert_eq!(a.stats().segments, 1);
+    assert_eq!(a.stats().reserved_bytes, 4096);
+    a.empty_cache().unwrap();
+    assert_eq!(d.m().physical, 0);
+    assert!(d.m().handles.is_empty());
+    assert!(d.m().reserved.is_empty());
+    assert_eq!(a.stats().reserved_bytes, 0);
+    assert_eq!(a.stats().segments, 0);
+}
+
+#[test]
+fn drop_returns_outstanding_raw_allocations_for_vmm_and_fallback() {
+    for fallback_mode in [false, true] {
+        let (a, d) = if fallback_mode {
+            fallback(64 * MIB, 64 * MIB)
+        } else {
+            vmm(64 * MIB, 64 * MIB)
+        };
+        let live = a.malloc(4096, 1).unwrap();
+        let _live_large = a.malloc(3 * MIB, 1).unwrap();
+        let _live_other_stream = a.malloc(8192, 2).unwrap();
+        a.record_stream(live, 7).unwrap();
+        let idle = a.malloc(4096, 1).unwrap();
+        a.free_ptr(idle).unwrap();
+        // A retirement event still queued at drop.
+        let retiring = a.malloc(4096, 1).unwrap();
+        a.record_stream(retiring, 8).unwrap();
+        a.free_ptr(retiring).unwrap();
+        assert!(d.m().physical > 0);
+        d.logs();
+        drop(a);
+        let log = d.logs();
+        assert!(log.iter().any(|l| l == "stream_sync 7"), "{log:?}");
+        assert!(log.iter().any(|l| l == "stream_sync 1"), "{log:?}");
+        assert!(log.iter().any(|l| l == "stream_sync 2"), "{log:?}");
+        let m = d.m();
+        assert_eq!(m.physical, 0, "fallback={fallback_mode} {log:?}");
+        assert!(m.handles.is_empty());
+        assert!(m.reserved.is_empty());
+        assert!(m.live_events.is_empty(), "every event is destroyed");
+    }
+}
+
+#[test]
+fn drop_retries_a_failed_teardown_once() {
+    let (a, d) = fallback(64 * MIB, 64 * MIB);
+    let _live = a.malloc(4096, 1).unwrap();
+    d.m().fail_free = 1;
+    drop(a);
+    assert_eq!(d.m().physical, 0);
+}
+
+#[test]
+fn drop_leaks_a_segment_whose_foreign_stream_cannot_be_synchronised() {
+    let (a, d) = fallback(64 * MIB, 64 * MIB);
+    let live = a.malloc(4096, 1).unwrap();
+    a.record_stream(live, 7).unwrap();
+    let _other = a.malloc(8192, 2).unwrap();
+    d.m().fail_sync_on = Some(7);
+    drop(a);
+    let log = d.logs();
+    // Stream 7 may still use `live`: its segment is not freed; the other one is.
+    assert!(log.iter().any(|l| l == "stream_sync_fail 7"), "{log:?}");
+    assert_eq!(d.m().physical, 4096, "{log:?}");
+}
+
+/// A host model of the VMM capability queries.
+struct FakeProbe {
+    symbols: bool,
+    attribute: Result<Capability<bool>>,
+    granularity: Result<Capability<usize>>,
+    queries: Vec<&'static str>,
+}
+
+impl FakeProbe {
+    fn vmm(granularity: usize) -> Self {
+        Self {
+            symbols: true,
+            attribute: Ok(Capability::Supported(true)),
+            granularity: Ok(Capability::Supported(granularity)),
+            queries: Vec::new(),
+        }
+    }
+}
+
+impl VmmProbe for FakeProbe {
+    fn has_vmm_symbols(&self) -> bool {
+        self.symbols
+    }
+    fn vmm_attribute(&mut self) -> Result<Capability<bool>> {
+        self.queries.push("attribute");
+        self.attribute.clone()
+    }
+    fn granularity(&mut self) -> Result<Capability<usize>> {
+        self.queries.push("granularity");
+        self.granularity.clone()
+    }
+}
+
+fn hip_error(call: &'static str) -> Error {
+    Error::Hip {
+        call,
+        code: 999,
+        name: "hipErrorUnknown".into(),
+    }
+}
+
+/// Open an allocator over the fake driver the way `HipDriver::open` does: select the
+/// backing from the probe, then build the driver with the selected granularity.
+fn open_fake(mode: AllocatorMode, probe: &mut FakeProbe) -> Result<(CachingAllocator, FakeDriver)> {
+    let granularity = select_backing(mode, probe, "0 (fake)")?;
+    let d = FakeDriver::new(granularity, 64 * MIB, 64 * MIB);
+    Ok((CachingAllocator::with_driver(Box::new(d.clone())), d))
+}
+
+fn backing_of(opened: Result<(CachingAllocator, FakeDriver)>) -> Result<AllocatorBacking> {
+    opened.map(|(a, _)| a.backing())
+}
+
+#[test]
+fn auto_selects_vmm_when_every_query_answers() {
+    let mut probe = FakeProbe::vmm(64 * KIB);
+    let (a, d) = open_fake(AllocatorMode::Auto, &mut probe).unwrap();
+    assert_eq!(a.backing(), AllocatorBacking::Vmm);
+    assert_eq!(probe.queries, vec!["attribute", "granularity"]);
+    let _p = a.malloc(100, 1).unwrap();
+    assert_eq!(a.stats().reserved_bytes, 64 * KIB as u64);
+    assert!(d.logs().iter().any(|l| l == "create 65536"));
+}
+
+#[test]
+fn auto_falls_back_when_the_attribute_reports_unsupported() {
+    for attribute in [
+        Capability::Unsupported("hipErrorNotSupported".into()),
+        Capability::Supported(false),
+    ] {
+        let mut probe = FakeProbe::vmm(4096);
+        probe.attribute = Ok(attribute);
+        let (a, d) = open_fake(AllocatorMode::Auto, &mut probe).unwrap();
+        assert_eq!(a.backing(), AllocatorBacking::Fallback);
+        assert_eq!(probe.queries, vec!["attribute"]);
+        let _p = a.malloc(4096, 1).unwrap();
+        assert!(d.logs().iter().any(|l| l == "malloc 4096"));
+        match backing_of(open_fake(AllocatorMode::Vmm, &mut probe)) {
+            Err(Error::Unsupported { .. }) => {}
+            other => panic!("forced VMM must refuse: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn auto_falls_back_when_the_granularity_query_reports_unsupported() {
+    for granularity in [
+        Capability::Unsupported("hipErrorNotSupported".into()),
+        Capability::Supported(0),
+    ] {
+        let mut probe = FakeProbe::vmm(4096);
+        probe.granularity = Ok(granularity);
+        let (a, _) = open_fake(AllocatorMode::Auto, &mut probe).unwrap();
+        assert_eq!(a.backing(), AllocatorBacking::Fallback);
+        assert_eq!(probe.queries, vec!["attribute", "granularity"]);
+        match backing_of(open_fake(AllocatorMode::Vmm, &mut probe)) {
+            Err(Error::Unsupported { .. }) => {}
+            other => panic!("forced VMM must refuse: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn auto_and_vmm_propagate_real_driver_errors_from_either_query() {
+    for mode in [AllocatorMode::Auto, AllocatorMode::Vmm] {
+        let mut probe = FakeProbe::vmm(4096);
+        probe.attribute = Err(hip_error("hipDeviceGetAttribute(VMM)"));
+        match backing_of(open_fake(mode, &mut probe)) {
+            Err(Error::Hip { call, .. }) => assert_eq!(call, "hipDeviceGetAttribute(VMM)"),
+            other => panic!("{mode:?}: {other:?}"),
+        }
+        let mut probe = FakeProbe::vmm(4096);
+        probe.granularity = Err(hip_error("hipMemGetAllocationGranularity"));
+        match backing_of(open_fake(mode, &mut probe)) {
+            Err(Error::Hip { call, .. }) => assert_eq!(call, "hipMemGetAllocationGranularity"),
+            other => panic!("{mode:?}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn missing_vmm_symbols_mean_no_vmm_without_querying() {
+    let mut probe = FakeProbe::vmm(4096);
+    probe.symbols = false;
+    let (a, _) = open_fake(AllocatorMode::Auto, &mut probe).unwrap();
+    assert_eq!(a.backing(), AllocatorBacking::Fallback);
+    assert!(probe.queries.is_empty());
+    match backing_of(open_fake(AllocatorMode::Vmm, &mut probe)) {
+        Err(Error::Unsupported { .. }) => {}
+        other => panic!("forced VMM must refuse: {other:?}"),
+    }
+}
+
+#[test]
+fn forced_fallback_runs_no_capability_query() {
+    let mut probe = FakeProbe::vmm(4096);
+    probe.attribute = Err(hip_error("hipDeviceGetAttribute(VMM)"));
+    let (a, _) = open_fake(AllocatorMode::Fallback, &mut probe).unwrap();
+    assert_eq!(a.backing(), AllocatorBacking::Fallback);
+    assert!(probe.queries.is_empty());
+}
+
+#[test]
+fn hip_codes_that_mean_unsupported_are_told_apart_from_failures() {
+    assert!(attribute_code_is_unsupported(HIP_ERROR_NOT_SUPPORTED));
+    assert!(attribute_code_is_unsupported(HIP_ERROR_INVALID_VALUE));
+    assert!(granularity_code_is_unsupported(HIP_ERROR_NOT_SUPPORTED));
+    for code in [0, HIP_ERROR_OUT_OF_MEMORY, 100, 999] {
+        assert!(!attribute_code_is_unsupported(code), "{code}");
+        assert!(!granularity_code_is_unsupported(code), "{code}");
+    }
+    assert!(!granularity_code_is_unsupported(HIP_ERROR_INVALID_VALUE));
 }

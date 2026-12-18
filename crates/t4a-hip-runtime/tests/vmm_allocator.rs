@@ -2,7 +2,10 @@
 //! cross-stream retirement and contents across reuse.
 //!
 //! Without a HIP device each test prints the typed reason and returns, unless
-//! `T4A_REQUIRE_HIP=1` makes that a failure.
+//! `T4A_REQUIRE_HIP=1` makes that a failure. A forced-VMM test on a device without VMM
+//! is skipped the same way: only when the same device opens with the fallback backing (so
+//! the device works and only VMM is missing), and never under `T4A_REQUIRE_HIP=1`. Every
+//! other error fails the test.
 
 mod support;
 
@@ -17,6 +20,19 @@ fn require_runtime(mode: AllocatorMode) -> Option<Runtime> {
             assert!(
                 !support::hip_required(),
                 "T4A_REQUIRE_HIP=1 but no HIP device is usable: {error}"
+            );
+            eprintln!("skipped: {error}");
+            None
+        }
+        Err(error @ Error::Unsupported { .. }) if mode == AllocatorMode::Vmm => {
+            // Unsupported from a forced-VMM open is a skip only if the device itself is
+            // usable: a fallback open must succeed, otherwise the error is real.
+            if let Err(other) = Runtime::open_with_mode(0, AllocatorMode::Fallback) {
+                panic!("forced VMM refused ({error}) and the fallback open failed too: {other}");
+            }
+            assert!(
+                !support::hip_required(),
+                "T4A_REQUIRE_HIP=1 but HIP device 0 has no usable VMM: {error}"
             );
             eprintln!("skipped: {error}");
             None
