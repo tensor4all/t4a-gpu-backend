@@ -111,8 +111,9 @@ impl Runtime {
     /// [`Error::Unavailable`] when HIP is absent, [`Error::LibraryUnusable`] or
     /// [`Error::MissingSymbol`] for a broken or partial install, [`Error::DuplicateRuntime`] when another `libamdhip64` is
     /// already mapped, [`Error::Configuration`] for an empty
-    /// `HSA_OVERRIDE_GFX_VERSION`, [`Error::InvalidDevice`] for an unknown ordinal, [`Error::Unsupported`] when the device has no memory pools, and
-    /// [`Error::Hip`] for a failing HIP call.
+    /// `HSA_OVERRIDE_GFX_VERSION`, [`Error::InvalidDevice`] for an unknown ordinal,
+    /// [`Error::Unsupported`] when `TENFERRO_HIP_ALLOCATOR=vmm` is requested without
+    /// VMM, and [`Error::Hip`] for a failing HIP call.
     pub fn open(ordinal: usize) -> Result<Runtime> {
         let mode = allocator_mode_from_env()?;
         Runtime::open_with_mode(ordinal, mode)
@@ -256,14 +257,14 @@ impl Runtime {
         self.domain.synchronize()
     }
 
-    /// Bytes this runtime's pool holds.
+    /// Allocator accounting snapshot for this runtime (allocator-wide when shared).
     ///
     /// Memory a vendor library allocates on its own is not here; that is why vendor
-    /// workspaces are handed pool buffers.
+    /// workspaces are handed allocator buffers.
     ///
     /// # Errors
     ///
-    /// [`Error::Hip`] when the pool cannot be queried.
+    /// This snapshot is in-memory; no HIP call is made.
     pub fn pool_stats(&self) -> Result<PoolStats> {
         self.domain.pool_stats()
     }

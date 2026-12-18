@@ -270,14 +270,8 @@ impl Library {
     /// `F` must be an `unsafe extern "C" fn` type matching the symbol's real C
     /// signature.
     pub(crate) unsafe fn optional_function<F: Copy>(&self, name: &'static [u8]) -> Option<F> {
-        assert_eq!(
-            std::mem::size_of::<F>(),
-            std::mem::size_of::<*mut c_void>(),
-            "a symbol is resolved only as a function pointer"
-        );
-        let address = self.raw_symbol(name).ok()?;
-        // SAFETY: `F` is a function pointer type matching the symbol's signature.
-        Some(unsafe { std::mem::transmute_copy::<*mut c_void, F>(&address) })
+        // SAFETY: the caller guarantees `F` matches the symbol's C signature.
+        unsafe { self.function::<F>(name) }.ok()
     }
 }
 

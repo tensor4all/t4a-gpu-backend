@@ -190,9 +190,11 @@ fn unmapping_a_live_neighbour_hole_remaps_it_without_disturbing_others() {
     drop(seed);
     let alloc = CachingAllocator::open(0, AllocatorMode::Vmm).expect("allocator");
     let mut rt = Runtime::open_with_allocator(0, alloc.clone()).expect("runtime");
-    let a = rt.upload(&[1u8; 4096]).expect("a");
-    let b = rt.upload(&[2u8; 8192]).expect("b");
-    let c = rt.upload(&[3u8; 4096]).expect("c");
+    // Multi-megabyte sizes are whole multiples of any common driver granularity
+    // (4 KiB..2 MiB), so each buffer gets its own mapping on any supported device.
+    let a = rt.upload(&vec![1u8; 2 * 1024 * 1024]).expect("a");
+    let b = rt.upload(&vec![2u8; 4 * 1024 * 1024]).expect("b");
+    let c = rt.upload(&vec![3u8; 2 * 1024 * 1024]).expect("c");
     let pa = buffer_ptr(&mut rt, &a);
     let pb = buffer_ptr(&mut rt, &b);
     let pc = buffer_ptr(&mut rt, &c);
@@ -201,14 +203,20 @@ fn unmapping_a_live_neighbour_hole_remaps_it_without_disturbing_others() {
     rt.synchronize().expect("sync");
     alloc.empty_cache().expect("unmap the idle middle mapping");
     assert!(alloc.stats().reserved_bytes < reserved_three);
-    let d = rt.alloc_zeroed(8192).expect("remap hole");
+    let d = rt.alloc_zeroed(4 * 1024 * 1024).expect("remap hole");
     let pd = buffer_ptr(&mut rt, &d);
     assert_eq!(
         pd, pb,
         "lowest idle hole is remapped for the new allocation"
     );
-    assert_eq!(rt.download(&a).expect("a bytes"), vec![1u8; 4096]);
-    assert_eq!(rt.download(&c).expect("c bytes"), vec![3u8; 4096]);
+    assert_eq!(
+        rt.download(&a).expect("a bytes"),
+        vec![1u8; 2 * 1024 * 1024]
+    );
+    assert_eq!(
+        rt.download(&c).expect("c bytes"),
+        vec![3u8; 2 * 1024 * 1024]
+    );
     assert!(rt.download(&d).expect("d bytes").iter().all(|&x| x == 0));
     let _ = (pa, pc);
 }

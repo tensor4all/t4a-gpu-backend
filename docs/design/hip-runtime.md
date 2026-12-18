@@ -22,7 +22,8 @@ release-cache-then-retry-once OOM path.
   virtual range per (stream, pool) is reserved with `hipMemAddressReserve`; physical
   memory is created/mapped on demand with `hipMemCreate`/`hipMemMap` in whole multiples
   of `hipMemGetAllocationGranularity` (4 KiB on gfx1150/gfx1151), and `hipMemSetAccess`
-  is applied over the whole contiguous mapped run. ROCm rejects an isolated adjacent
+  is applied over the whole contiguous mapped run. Failed unmap/release/access paths
+  keep the block quarantined or track pending handles until cache release retries them. ROCm rejects an isolated adjacent
   `hipMemSetAccess` in some load orders on ROCm 7.2.1, hence the combined span. Idle
   mapped ranges are unmapped/released only on cache release (OOM retry or `trim_pool`).
 - **Fallback path.** Without VMM symbols/attribute the allocator uses synchronous
@@ -35,8 +36,9 @@ release-cache-then-retry-once OOM path.
   so `record_stream` + events govern cross-stream reuse.
 - **Accounting and OOM.** `CachingAllocatorStats` reports allocated, active, reserved,
   segments, retries, OOMs and map/unmap counts; `Runtime::pool_stats` exposes
-  `allocated_bytes` as used and `reserved_bytes` as reserved. `trim_pool` releases all
-  wholly idle ranges/backing allocations while keeping live blocks mapped.
+  `allocated_bytes` as used and `reserved_bytes` as reserved. `trim_pool(keep_bytes)`
+  keeps the cache when reserved bytes are at or below `keep_bytes`, otherwise releases
+  all wholly idle ranges/backing allocations while keeping live blocks mapped.
 
 ## 1. Boundary
 

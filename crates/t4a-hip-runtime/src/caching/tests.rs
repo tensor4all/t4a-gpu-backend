@@ -22,6 +22,7 @@ struct Model {
     fail_map: bool,
     fail_access: bool,
     fail_release: bool,
+    fail_unmap: bool,
     fail_event_on: Option<u64>,
 }
 
@@ -113,7 +114,13 @@ impl Driver for FakeDriver {
         Ok(())
     }
     fn mem_unmap(&mut self, _ptr: u64, bytes: usize) -> Result<()> {
-        self.m().log.push(format!("unmap {bytes}"));
+        let mut m = self.m();
+        if m.fail_unmap {
+            m.fail_unmap = false;
+            m.log.push(format!("unmap_fail {bytes}"));
+            return Err(Error::invalid("injected unmap failure"));
+        }
+        m.log.push(format!("unmap {bytes}"));
         Ok(())
     }
     fn set_access(&mut self, _ptr: u64, bytes: usize) -> Result<()> {
@@ -409,6 +416,7 @@ fn foreign_stream_event_record_failure_keeps_block_out_of_cache() {
     d.m().fail_event_on = Some(9);
     assert!(a.free_ptr(p).is_err());
     d.complete_stream(7);
+    d.m().fail_event_on = None;
     a.free_ptr(neighbor).unwrap();
     let q = a.malloc(4096, 1).unwrap();
     assert_eq!(q, neighbor);
@@ -445,6 +453,7 @@ fn release_failure_after_unmap_leaves_state_coherent_for_remap() {
     a.free_ptr(q).unwrap();
     a.empty_cache().unwrap();
     assert_eq!(a.stats().reserved_bytes, 0);
+    assert_eq!(d.m().physical, 0, "failed handle release is retried");
 }
 
 #[test]
@@ -475,5 +484,48 @@ fn trim_to_keeps_cache_below_threshold_and_releases_above() {
     a.trim_to((reserved + 4096) as usize).unwrap();
     assert_eq!(a.stats().reserved_bytes, reserved);
     a.trim_to((reserved - 1) as usize).unwrap();
+    assert_eq!(a.stats().reserved_bytes, 0);
+}
+
+#[test]
+fn failed_access_and_failed_unmap_rollback_quarantines_mapping() {
+    let (a, d) = vmm(64 * MIB, 64 * MIB);
+    let live = a.malloc(4096, 1).unwrap();
+    d.m().fail_access = true;
+    d.m().fail_unmap = true;
+    match a.malloc(4096, 1) {
+        Err(Error::InvalidArgument { .. }) => {}
+        other => panic!("expected injected access failure, got {other:?}"),
+    }
+    let log = d.logs();
+    assert!(log.iter().any(|l| l.starts_with("access_fail ")));
+    assert!(log.iter().any(|l| l.starts_with("unmap_fail ")));
+    let reserved = a.stats().reserved_bytes;
+    assert!(reserved >= 8192);
+    // The quarantined block is not handed out as free; a new allocation maps a fresh
+    // unit rather than reusing the inaccessible mapping.
+    let other = a.malloc(4096, 1).unwrap();
+    assert_ne!(other, live + 4096);
+    a.free_ptr(other).unwrap();
+    a.free_ptr(live).unwrap();
+    // Cache release can still unmap the quarantined mapping and return it to the pool.
+    a.empty_cache().unwrap();
+    assert_eq!(a.stats().reserved_bytes, 0);
+    assert_eq!(d.m().physical, 0);
+}
+
+#[test]
+fn partial_event_record_failure_is_retried_during_cache_release() {
+    let (a, d) = vmm(64 * MIB, 64 * MIB);
+    let p = a.malloc(4096, 1).unwrap();
+    a.record_stream(p, 7).unwrap();
+    a.record_stream(p, 9).unwrap();
+    d.m().fail_event_on = Some(9);
+    assert!(a.free_ptr(p).is_err());
+    // Stream 7's event was recorded before stream 9 failed.
+    assert_eq!(a.stats().active_bytes, 4096);
+    d.m().fail_event_on = None;
+    a.empty_cache().unwrap();
+    assert_eq!(a.stats().active_bytes, 0);
     assert_eq!(a.stats().reserved_bytes, 0);
 }

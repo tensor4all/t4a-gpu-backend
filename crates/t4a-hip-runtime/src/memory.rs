@@ -12,11 +12,12 @@ use crate::error::Result;
 
 static NEXT_DOMAIN: AtomicU64 = AtomicU64::new(1);
 
-/// One stream, one explicitly created pool and the identity they share.
+/// One stream, one caching allocator (possibly shared) and the identity they share.
 ///
-/// Every buffer holds the domain alive, so the stream and pool outlive every
+/// Every buffer holds the domain alive, so the stream and allocator outlive every
 /// allocation and every queued free. The domain is destroyed only after its last
-/// buffer is gone: the stream is synchronised, the pool destroyed, then the stream.
+/// buffer is gone: the stream is synchronised, the allocator's idle cache is closed,
+/// then the stream is destroyed.
 pub(crate) struct Domain {
     hip: &'static HipTable,
     ordinal: i32,
@@ -25,9 +26,9 @@ pub(crate) struct Domain {
     id: u64,
 }
 
-// SAFETY: the HIP runtime API is thread-safe. The stream and pool handles are plain
-// values whose operations are ordered by the stream; every entry point activates the
-// owning device first because HIP's current device is per thread.
+// SAFETY: the HIP runtime API is thread-safe. The stream handle is a plain value whose
+// operations are ordered by the stream; every entry point activates the owning device
+// first because HIP's current device is per thread.
 unsafe impl Send for Domain {}
 unsafe impl Sync for Domain {}
 

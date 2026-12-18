@@ -362,6 +362,7 @@ struct Block {
     ptr: u64,
     allocated: bool,
     mapped: bool,
+    quarantined: bool,
     prev: Option<BlockId>,
     next: Option<BlockId>,
     event_count: usize,
@@ -379,6 +380,7 @@ impl Block {
             ptr,
             allocated: false,
             mapped: true,
+            quarantined: false,
             prev: None,
             next: None,
             event_count: 0,
@@ -403,7 +405,10 @@ struct Mapping {
 }
 
 enum Backing {
-    Vmm { mappings: BTreeMap<u64, Mapping> },
+    Vmm {
+        mappings: BTreeMap<u64, Mapping>,
+        pending_releases: Vec<u64>,
+    },
     Fallback,
 }
 
@@ -428,6 +433,7 @@ impl Segment {
             granularity,
             backing: Backing::Vmm {
                 mappings: BTreeMap::new(),
+                pending_releases: Vec::new(),
             },
         })
     }
@@ -449,10 +455,39 @@ impl Segment {
         matches!(self.backing, Backing::Fallback)
     }
 
+    fn retry_releases(&mut self, driver: &mut dyn Driver) -> Result<()> {
+        let Backing::Vmm {
+            pending_releases, ..
+        } = &mut self.backing
+        else {
+            return Ok(());
+        };
+        while let Some(&handle) = pending_releases.last() {
+            match driver.mem_release(handle) {
+                Ok(()) => {
+                    pending_releases.pop();
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    fn mapping_len_at(&self, ptr: u64) -> Option<usize> {
+        match &self.backing {
+            Backing::Vmm { mappings, .. } => mappings.get(&ptr).map(|m| m.size),
+            Backing::Fallback => None,
+        }
+    }
+
     /// Map at least `size` bytes (rounded up to granularity, capped by `limit`).
     /// Returns `Ok(0)` when the driver reports out of memory.
     fn map(&mut self, driver: &mut dyn Driver, ptr: u64, size: usize) -> Result<usize> {
-        let Backing::Vmm { mappings } = &mut self.backing else {
+        let Backing::Vmm {
+            mappings,
+            pending_releases,
+        } = &mut self.backing
+        else {
             return Err(Error::invalid("map called on fallback backing"));
         };
         let g = self.granularity;
@@ -465,7 +500,9 @@ impl Segment {
             return Ok(0);
         };
         if let Err(error) = driver.mem_map(ptr, map_len, handle) {
-            let _ = driver.mem_release(handle);
+            if driver.mem_release(handle).is_err() {
+                pending_releases.push(handle);
+            }
             return Err(error);
         }
         mappings.insert(
@@ -497,17 +534,12 @@ impl Segment {
         }
         if let Err(error) = driver.set_access(span_start, (span_end - span_start) as usize) {
             // Roll back the new mapping and physical handle. If unmap itself fails the
-            // mapping record stays so teardown can retry and no caller sees it as free.
-            match driver.mem_unmap(ptr, map_len) {
-                Ok(()) => {
-                    mappings.remove(&ptr);
-                    let _ = driver.mem_release(handle);
-                }
-                Err(_) => {
-                    // Leave the mapping tracked as still mapped at the VA range.
-                    if let Some(m) = mappings.get_mut(&ptr) {
-                        m.handle = handle;
-                    }
+            // mapping record stays so the block is quarantined as mapped and teardown can
+            // retry it; no caller sees it as allocatable free memory.
+            if driver.mem_unmap(ptr, map_len).is_ok() {
+                mappings.remove(&ptr);
+                if driver.mem_release(handle).is_err() {
+                    pending_releases.push(handle);
                 }
             }
             return Err(error);
@@ -524,7 +556,11 @@ impl Segment {
         driver: &mut dyn Driver,
         ptr: u64,
     ) -> Result<(usize, Option<Error>)> {
-        let Backing::Vmm { mappings } = &mut self.backing else {
+        let Backing::Vmm {
+            mappings,
+            pending_releases,
+        } = &mut self.backing
+        else {
             return Err(Error::invalid("unmap called on fallback backing"));
         };
         let Some(mapping) = mappings.get(&ptr).copied() else {
@@ -533,13 +569,21 @@ impl Segment {
         driver.stream_synchronize(self.stream)?;
         driver.mem_unmap(ptr, mapping.size)?;
         mappings.remove(&ptr);
-        let release_error = driver.mem_release(mapping.handle).err();
+        let release_error = match driver.mem_release(mapping.handle) {
+            Ok(()) => None,
+            Err(error) => {
+                pending_releases.push(mapping.handle);
+                Some(error)
+            }
+        };
         Ok((mapping.size, release_error))
     }
 
     fn mappings(&self) -> Vec<(u64, usize)> {
         match &self.backing {
-            Backing::Vmm { mappings } => mappings.iter().map(|(&ptr, m)| (ptr, m.size)).collect(),
+            Backing::Vmm { mappings, .. } => {
+                mappings.iter().map(|(&ptr, m)| (ptr, m.size)).collect()
+            }
             Backing::Fallback => Vec::new(),
         }
     }
@@ -547,12 +591,20 @@ impl Segment {
     fn destroy(mut self, driver: &mut dyn Driver) -> Result<()> {
         driver.stream_synchronize(self.stream)?;
         match &mut self.backing {
-            Backing::Vmm { mappings } => {
+            Backing::Vmm {
+                mappings,
+                pending_releases,
+            } => {
                 let entries: Vec<(u64, Mapping)> = mappings.iter().map(|(&p, &m)| (p, m)).collect();
                 mappings.clear();
                 for (ptr, m) in entries {
                     driver.mem_unmap(ptr, m.size)?;
-                    driver.mem_release(m.handle)?;
+                    if driver.mem_release(m.handle).is_err() {
+                        pending_releases.push(m.handle);
+                    }
+                }
+                while let Some(handle) = pending_releases.pop() {
+                    driver.mem_release(handle)?;
                 }
                 driver.address_free(self.ptr, self.size)
             }
@@ -671,7 +723,7 @@ impl State {
     }
 
     fn malloc(&mut self, orig_size: usize, stream: u64) -> Result<u64> {
-        let _ = self.retry_pending_frees();
+        self.retry_pending_frees()?;
         self.process_events()?;
         let Some(size) = Self::round_size(orig_size) else {
             self.stats.num_ooms += 1;
@@ -786,7 +838,13 @@ impl State {
     fn split_free_block(&mut self, id: BlockId, offset: usize) -> BlockId {
         let (stream, pool, rc, ptr, size, segment, next) = {
             let b = self.b(id);
-            assert!(!b.allocated && b.mapped && b.event_count == 0 && b.stream_uses.is_empty());
+            assert!(
+                !b.allocated
+                    && !b.quarantined
+                    && b.mapped
+                    && b.event_count == 0
+                    && b.stream_uses.is_empty()
+            );
             assert!(offset > 0 && offset < b.size);
             (
                 b.stream,
@@ -894,6 +952,7 @@ impl State {
             let b = self.bm(target);
             b.size = unmapped;
             b.mapped = false;
+            b.quarantined = false;
         }
         let prev = self.b(target).prev;
         self.try_merge_blocks(target, prev);
@@ -918,6 +977,10 @@ impl State {
         for seg_id in segment_ids {
             if !self.segments.contains_key(&seg_id) {
                 continue;
+            }
+            {
+                let seg = self.segments.get_mut(&seg_id).expect("live segment");
+                seg.retry_releases(self.driver.as_mut())?;
             }
             let mappings = self
                 .segments
@@ -992,7 +1055,7 @@ impl State {
         let allocatable = |s: &Self, b: Option<BlockId>| match b {
             Some(id) => {
                 let b = s.b(id);
-                !b.allocated && b.event_count == 0 && b.stream_uses.is_empty()
+                !b.allocated && !b.quarantined && b.event_count == 0 && b.stream_uses.is_empty()
             }
             None => false,
         };
@@ -1040,6 +1103,46 @@ impl State {
         Ok(Some(candidate))
     }
 
+    /// Record a block whose VA mapping exists after a failed access/rollback as mapped
+    /// but quarantined: kept out of every free index until cache release unmaps it.
+    fn quarantine_mapped_block(&mut self, to_map: BlockId, mapped_len: usize) {
+        let (block_size, segment_id, ptr, stream, pool, rc, next) = {
+            let b = self.b(to_map);
+            (
+                b.size,
+                b.segment,
+                b.ptr,
+                b.stream,
+                b.pool,
+                b.registration_counter,
+                b.next,
+            )
+        };
+        if self.b(to_map).mapped || self.b(to_map).quarantined {
+            return;
+        }
+        self.erase_unmapped(to_map);
+        self.bm(to_map).mapped = true;
+        self.bm(to_map).quarantined = true;
+        if mapped_len < block_size {
+            let mut remaining = Block::new(
+                stream,
+                block_size - mapped_len,
+                pool,
+                ptr + mapped_len as u64,
+                segment_id,
+            );
+            remaining.mapped = false;
+            remaining.registration_counter = rc;
+            let remaining = self.new_block(remaining);
+            self.splice(remaining, Some(to_map), next);
+            self.insert_unmapped(remaining);
+            self.bm(to_map).size = mapped_len;
+        }
+        self.stats.reserved_bytes += mapped_len as u64;
+        self.stats.num_device_alloc += 1;
+    }
+
     fn map_block(&mut self, to_map: BlockId, size: usize) -> Result<bool> {
         let (ptr, block_size, segment_id, mapped) = {
             let b = self.b(to_map);
@@ -1048,7 +1151,19 @@ impl State {
         assert!(!mapped && size <= block_size);
         let mapped_len = {
             let seg = self.segments.get_mut(&segment_id).expect("live segment");
-            seg.map(self.driver.as_mut(), ptr, size)?
+            match seg.map(self.driver.as_mut(), ptr, size) {
+                Ok(n) => n,
+                Err(error) => {
+                    if let Some(lingering) = self
+                        .segments
+                        .get(&segment_id)
+                        .and_then(|s| s.mapping_len_at(ptr))
+                    {
+                        self.quarantine_mapped_block(to_map, lingering);
+                    }
+                    return Err(error);
+                }
+            }
         };
         if mapped_len == 0 {
             return Ok(false);
@@ -1174,6 +1289,8 @@ impl State {
         {
             let s = self.b(src);
             if s.allocated
+                || s.quarantined
+                || self.b(dst).quarantined
                 || s.event_count > 0
                 || !s.stream_uses.is_empty()
                 || self.b(dst).mapped != s.mapped
@@ -1261,14 +1378,14 @@ impl State {
         let pending: Vec<BlockId> = self
             .blocks
             .iter()
-            .filter(|(_, b)| !b.allocated && b.event_count == 0 && !b.stream_uses.is_empty())
+            .filter(|(_, b)| !b.allocated && !b.stream_uses.is_empty())
             .map(|(&id, _)| id)
             .collect();
         for id in pending {
             if self
                 .blocks
                 .get(&id)
-                .is_some_and(|b| b.event_count == 0 && !b.stream_uses.is_empty())
+                .is_some_and(|b| !b.stream_uses.is_empty())
             {
                 self.insert_events(id)?;
             }
@@ -1304,17 +1421,28 @@ impl State {
         }
     }
     fn synchronize_and_free_events(&mut self) -> Result<()> {
-        let _ = self.retry_pending_frees();
         self.stats.num_sync_all_streams += 1;
-        let streams: Vec<u64> = self.events.keys().copied().collect();
-        for stream in streams {
-            while let Some(&(event, block)) = self.events.get(&stream).and_then(|q| q.front()) {
-                self.driver.event_synchronize(event)?;
-                self.retire_event(stream, event, block);
+        loop {
+            self.retry_pending_frees()?;
+            let streams: Vec<u64> = self.events.keys().copied().collect();
+            if streams.is_empty() {
+                let still_pending = self
+                    .blocks
+                    .values()
+                    .any(|b| !b.allocated && !b.stream_uses.is_empty());
+                if !still_pending {
+                    return Ok(());
+                }
+                continue;
             }
-            self.events.remove(&stream);
+            for stream in streams {
+                while let Some(&(event, block)) = self.events.get(&stream).and_then(|q| q.front()) {
+                    self.driver.event_synchronize(event)?;
+                    self.retire_event(stream, event, block);
+                }
+                self.events.remove(&stream);
+            }
         }
-        Ok(())
     }
     fn snapshot(&self) -> CachingAllocatorStats {
         let mut stats = self.stats;
