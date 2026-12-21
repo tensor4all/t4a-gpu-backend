@@ -23,4 +23,4 @@ rather than clean errors:
   call that would page-fault and hang on the wrong one.
 
 This crate has no safe API and no policy; `t4a-hip-runtime` owns streams, pools and
-their lifetimes. See [`docs/design/hip-runtime.md`](../../docs/design/hip-runtime.md).
+their lifetimes. See [`docs/design/hip-runtime.md`](https://github.com/tensor4all/t4a-gpu-backend/blob/main/docs/design/hip-runtime.md).
