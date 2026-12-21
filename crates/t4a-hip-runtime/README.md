@@ -21,4 +21,4 @@ Validation: `cargo test -p t4a-hip-runtime` runs everywhere and reports a typed 
 for each hardware test it cannot run; `T4A_REQUIRE_HIP=1` turns a missing device into a
 failure. `cargo run --release -p t4a-hip-runtime --example rocblas_gflops` records GEMM
 throughput per dtype and size. Measurements, mechanisms and limits are in
-[`docs/design/hip-runtime.md`](../../docs/design/hip-runtime.md).
+[`docs/design/hip-runtime.md`](https://github.com/tensor4all/t4a-gpu-backend/blob/main/docs/design/hip-runtime.md).
