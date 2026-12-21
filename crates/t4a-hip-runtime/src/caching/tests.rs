@@ -831,3 +831,13 @@ fn hip_codes_that_mean_unsupported_are_told_apart_from_failures() {
     }
     assert!(!granularity_code_is_unsupported(HIP_ERROR_INVALID_VALUE));
 }
+
+#[test]
+fn segment_base_returns_the_segment_start_for_trace_blocks() {
+    let (a, _) = vmm(64 * MIB, 64 * MIB);
+    let p = a.malloc(3 * MIB, 1).unwrap();
+    let state = a.lock();
+    let base = state.backend.segment_base(1).expect("segment 1");
+    assert_eq!(base, p);
+    assert_eq!(state.backend.segment_base(99), None);
+}

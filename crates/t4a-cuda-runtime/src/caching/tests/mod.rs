@@ -840,3 +840,13 @@ fn fallback_trace_line_reports_the_pool_free_blocks_of_an_eight_gib_miss() {
     // Only requests of 8 GiB and up are traced.
     assert_eq!(TRACE_MIN_REQUEST_BYTES, 8 * GIB);
 }
+
+#[test]
+fn segment_base_returns_the_segment_start_for_trace_blocks() {
+    let (a, _) = allocator(64 * MIB, 64 * MIB);
+    let p = a.malloc(3 * MIB, 1).unwrap();
+    let state = a.lock();
+    let base = state.backend.segment_base(1).expect("segment 1");
+    assert_eq!(base, p);
+    assert_eq!(state.backend.segment_base(99), None);
+}

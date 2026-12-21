@@ -1,6 +1,7 @@
 //! Tests of the block policy over a host model backend: every segment is one mapped range of
 //! exactly the requested size, with a byte cap standing in for device memory.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use super::*;
@@ -51,8 +52,9 @@ struct TestBackend {
     used: usize,
     next_ptr: u64,
     next_segment: SegmentId,
-    segments: HashMap<SegmentId, usize>,
+    segments: HashMap<SegmentId, (u64, usize)>,
     log: Vec<&'static str>,
+    trace_lines: RefCell<Vec<String>>,
 }
 
 impl TestBackend {
@@ -65,6 +67,7 @@ impl TestBackend {
             next_segment: 1,
             segments: HashMap::new(),
             log: Vec::new(),
+            trace_lines: RefCell::new(Vec::new()),
         }
     }
 }
@@ -92,7 +95,7 @@ impl Backend for TestBackend {
         self.next_ptr += size as u64 + (1 << 20);
         let seg = self.next_segment;
         self.next_segment += 1;
-        self.segments.insert(seg, size);
+        self.segments.insert(seg, (ptr, size));
         let id = core.add_segment_block(stream, size, pool, ptr, seg, true);
         core.stats.reserved_bytes += size as u64;
         core.erase_from_blocks(id);
@@ -108,7 +111,7 @@ impl Backend for TestBackend {
         for id in idle {
             core.erase_from_blocks(id);
             let block = core.remove_block(id).expect("live");
-            let size = self.segments.remove(&block.segment).expect("segment");
+            let (_, size) = self.segments.remove(&block.segment).expect("segment");
             self.used -= size;
             core.stats.reserved_bytes -= size as u64;
             self.log.push("release");
@@ -117,6 +120,12 @@ impl Backend for TestBackend {
     }
     fn out_of_memory(bytes: usize) -> TestError {
         TestError::Oom(bytes)
+    }
+    fn segment_base(&self, segment: SegmentId) -> Option<u64> {
+        self.segments.get(&segment).map(|&(base, _)| base)
+    }
+    fn emit_trace_line(&self, line: &str) {
+        self.trace_lines.borrow_mut().push(line.to_string());
     }
 }
 
@@ -215,6 +224,70 @@ fn failed_event_record_is_retried_only_when_enabled() {
             assert_eq!(core.stats.reserved_bytes, 4096);
         }
     }
+}
+
+struct TraceEnvGuard;
+
+impl TraceEnvGuard {
+    fn set(value: &str) -> Self {
+        std::env::set_var(TRACE_BLOCKS_ENV, value);
+        Self
+    }
+}
+
+impl Drop for TraceEnvGuard {
+    fn drop(&mut self) {
+        std::env::remove_var(TRACE_BLOCKS_ENV);
+    }
+}
+
+#[test]
+fn trace_blocks_prints_request_path_and_free_blocks_only_when_set() {
+    let mut core = BlockCore::new(false);
+    let mut be = TestBackend::new(1 << 30);
+    let p = malloc(&mut core, &mut be, 4096, 1).unwrap();
+    free(&mut core, &mut be, p).unwrap();
+    be.trace_lines.borrow_mut().clear();
+
+    let guard = TraceEnvGuard::set("1");
+    let q = malloc(&mut core, &mut be, 4096, 1).unwrap();
+    assert_eq!(q, p);
+    let lines = be.trace_lines.borrow().clone();
+    assert_eq!(lines.len(), 1);
+    let line = &lines[0];
+    assert!(line.contains("req=4096"), "{line}");
+    assert!(line.contains("rounded=4096"), "{line}");
+    assert!(line.contains("stream=1"), "{line}");
+    assert!(line.contains("pool=small"), "{line}");
+    assert!(line.contains("path=reuse"), "{line}");
+    assert!(line.contains("nfree=1"), "{line}");
+    assert!(
+        line.contains(&format!(
+            "(stream=1,size=4096,seg=1,off={})",
+            p - be.segments[&1].0
+        )),
+        "{line}"
+    );
+
+    be.trace_lines.borrow_mut().clear();
+    malloc(&mut core, &mut be, 8192, 2).unwrap();
+    let lines = be.trace_lines.borrow().clone();
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].contains("path=new_segment"), "{}", lines[0]);
+
+    be.trace_lines.borrow_mut().clear();
+    assert_eq!(
+        malloc(&mut core, &mut be, 1 << 40, 3),
+        Err(TestError::Oom(1 << 40))
+    );
+    let lines = be.trace_lines.borrow().clone();
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].contains("path=oom_after_retry"), "{}", lines[0]);
+
+    drop(guard);
+    be.trace_lines.borrow_mut().clear();
+    malloc(&mut core, &mut be, 4096, 1).unwrap();
+    assert!(be.trace_lines.borrow().is_empty());
 }
 
 #[test]
