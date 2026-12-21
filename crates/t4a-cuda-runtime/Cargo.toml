@@ -1,6 +1,6 @@
 [package]
 name = "t4a-cuda-runtime"
-version = "0.1.2"
+version = "0.1.3"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
@@ -25,7 +25,7 @@ cudarc = { version = "=0.19.10", default-features = false, features = [
     "dynamic-loading",
     "cuda-12080",
 ] }
-t4a-caching-core = { path = "../t4a-caching-core", version = "=0.1.0" }
+t4a-caching-core = { path = "../t4a-caching-core", version = "=0.1.1" }
 thiserror = "2"
 
 # Only for the fault-injection integration test, which must provoke a real
