@@ -4,6 +4,12 @@ From this repository, with the job's Python environment (CUDA PyTorch, NumPy,
 and artensor `d18f3253e6e8` with its tenferro extension built against the
 allocator candidate), run on an exclusive GPU:
 
+The extension must be built against tenferro-rs
+`c5e08e62a30f35f6a58e945234183e33ad2ef9a6` or a later `main`, which contain the
+tenferro-rs#3085 fix. The run record must carry the tenferro-rs commit sha
+(`git rev-parse HEAD` in the checkout used for the build). Job 15193 built
+against `50438e5d97d6`, which predates the fix, and failed the memory gates.
+
 ```sh
 python3 tests/n30m14/run.py "$ARTENSOR_DIR" "$N30M14_DATA_DIR" --gpu "$GPU_UUID"
 ```
