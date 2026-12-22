@@ -40,9 +40,19 @@ JSON Lines on stdout:
 
 The entire reserved series must stay under both the fixed 29,184 MiB bound
 and 1.05× the measured expandable reserved maximum. The judge also rejects
-an uninterrupted nondecreasing staircase (at least two increases) ending
-above the expandable maximum, even within the 5% allowance. Ordinary cache
-warm-up to the torch level is not a failure. The device peak must be at most
+a nondecreasing series ending more than 0.5% above the expandable maximum,
+even within the 5% allowance. Ordinary cache warm-up to the torch level is not
+a failure.
+
+The 0.5% margin replaces an earlier rule that rejected any nondecreasing
+staircase ending above the expandable maximum. In job 15198
+(`job-15198.jsonl`) that rule failed our series at +18,874,368 bytes (0.07%),
+flat from step 118 of 205, and also matched the torch native series of the same
+run at +16,777,216 bytes (0.06%). It therefore did not separate allocator
+growth from ordinary warm-up. The pre-fix series of jobs 11416 and 15193 ended
+about 23% above the torch level and still fails.
+
+The device peak must be at most
 29,184 MiB, and steady time at most 0.92 s and 1.05× torch native. All arms
 must match the input reference (minimum amplitude fidelity ≥ 0.99999).
 Incomplete traces or measurement errors exit nonzero, as does a failed verdict.

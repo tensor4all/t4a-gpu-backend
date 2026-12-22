@@ -11,12 +11,10 @@ def reserved_failures(values, expandable_peak):
     failures = []
     if peak > PEAK_MIB * 2**20 or peak * 100 > expandable_peak * 105:
         failures.append("reserved_max")
-    # Normal cache warm-up can be monotonic. Reject growth beyond the measured
-    # torch plateau even if it is still inside the 5% allowance. Ties count as
-    # part of a staircase, not as evidence that growth stopped.
-    if (values[-1] > expandable_peak
-            and all(a <= b for a, b in zip(values, values[1:]))
-            and len(set(values)) >= 3):
+    # Normal cache warm-up is monotonic and can end slightly above the torch
+    # plateau. Reject a nondecreasing series ending more than 0.5% above it,
+    # even if it is still inside the 5% allowance.
+    if values[-1] * 1000 > expandable_peak * 1005 and values == sorted(values):
         failures.append("reserved_monotonic_growth")
     return failures
 

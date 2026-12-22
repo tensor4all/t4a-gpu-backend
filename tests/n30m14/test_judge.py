@@ -1,7 +1,8 @@
+from pathlib import Path
 import unittest
 
-from judge import judge, reserved_failures
-from run import trace_ours
+from judge import ARMS, judge, reserved_failures
+from run import records, trace_ours
 
 
 class AcceptanceTest(unittest.TestCase):
@@ -21,6 +22,25 @@ class AcceptanceTest(unittest.TestCase):
         self.assertEqual(reserved_failures([90, 100, 103, 103], 100),
                          ["reserved_monotonic_growth"])
         self.assertEqual(reserved_failures([90, 99, 100, 100], 100), [])
+
+    def test_monotonic_growth_tolerance_is_half_a_percent(self):
+        self.assertEqual(reserved_failures([900, 1005], 1000), [])
+        self.assertEqual(reserved_failures([900, 1006], 1000),
+                         ["reserved_monotonic_growth"])
+
+    def test_job_15198_warm_up_passes(self):
+        # Recorded output of Slurm job 15198 (tenferro-rs c5e08e62), verbatim.
+        # Its last line is the verdict of the earlier rule.
+        path = Path(__file__).with_name("job-15198.jsonl")
+        *steps, summary = records(path.read_text())
+        series = {arm: [row[f"{arm}_reserved_bytes"] for row in steps
+                        if row[f"{arm}_reserved_bytes"] is not None] for arm in ARMS}
+        expandable = max(series["torch_expandable"])
+        for arm in ARMS:
+            self.assertEqual(reserved_failures(series[arm], expandable), [], arm)
+        result = judge(series, summary["peak_mib"], summary["steady_s"],
+                       summary["min_fidelity"])
+        self.assertEqual(result["failures"], [])
 
     def test_workspace_min_is_only_a_failing_reference(self):
         # Job 11412: memory and fidelity are fine, speed is not.
