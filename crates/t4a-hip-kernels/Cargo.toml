@@ -13,7 +13,7 @@ categories = ["hardware-support", "science"]
 
 [dependencies]
 t4a-hip-sys = { path = "../t4a-hip-sys", version = "=0.1.0" }
-t4a-hip-runtime = { path = "../t4a-hip-runtime", version = "=0.1.0" }
+t4a-hip-runtime = { path = "../t4a-hip-runtime", version = "=0.1.1" }
 # The CUDA crate is the single source of truth for the kernel text, the ABI header and
 # the launch planning. It has no dependencies of its own with default features off.
 t4a-cuda-kernels = { version = "0.4.0", default-features = false }
