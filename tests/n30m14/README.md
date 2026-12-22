@@ -10,6 +10,12 @@ tenferro-rs#3085 fix. The run record must carry the tenferro-rs commit sha
 (`git rev-parse HEAD` in the checkout used for the build). Job 15193 built
 against `50438e5d97d6`, which predates the fix, and failed the memory gates.
 
+artensor `d18f3253e6e8` requires tenferro `0.13`. Change the `tenferro-*`
+requirements in its `tenferro_backend/Cargo.toml` to the checkout's version
+(`0.15` at `c5e08e62`): Cargo otherwise ignores the `[patch.crates-io]` paths
+with only a warning and builds the crates.io release. Before measuring, check
+that `cargo tree --features cuda -i tenferro-gpu` shows the checkout's path.
+
 ```sh
 python3 tests/n30m14/run.py "$ARTENSOR_DIR" "$N30M14_DATA_DIR" --gpu "$GPU_UUID"
 ```
