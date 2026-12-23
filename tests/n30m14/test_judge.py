@@ -1,8 +1,30 @@
+import os
 from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
 import unittest
 
 from judge import ARMS, judge, reserved_failures
 from run import records, trace_ours
+
+# Stand-in for artensor's bench_backends.py: valid runs and a one-sample pool
+# trace, broken as FAKE_FAULT asks. It waits for the fake memory monitor.
+FAKE_BENCHMARK = """
+import json, os, sys, time
+while not os.path.exists(os.environ["FAKE_MONITOR_READY"]):
+    time.sleep(0.01)
+print("scheme 1 steps, 1000 bitstrings;")
+for run in range(1, int(sys.argv[sys.argv.index("--repeats") + 1]) + 1):
+    print(json.dumps({"run": run, "seconds": 0.5, "fidelity": 1.0}))
+if os.environ["FAKE_FAULT"] == "measurement_error":
+    sys.exit("fake measurement error")
+if "TENFERRO_CUDA_POOL_TRACE" in os.environ:
+    print("step 0 reserved_bytes 10 used_bytes 5", file=sys.stderr)
+    print(json.dumps({"schema": "tenferro.cuda-pool-trace.v1", "samples": 2,
+                      "recorded": 2, "peak_reserved_bytes": 10,
+                      "last_reserved_bytes": 10}), file=sys.stderr)
+"""
 
 
 class AcceptanceTest(unittest.TestCase):
@@ -27,6 +49,31 @@ class AcceptanceTest(unittest.TestCase):
         self.assertEqual(reserved_failures([900, 1005], 1000), [])
         self.assertEqual(reserved_failures([900, 1006], 1000),
                          ["reserved_monotonic_growth"])
+
+    def test_flat_series_above_the_tolerance_fails(self):
+        self.assertEqual(reserved_failures([1005, 1005], 1000), [])
+        values = [1006, 1006]
+        self.assertEqual(reserved_failures(values, 1000),
+                         ["reserved_monotonic_growth"])
+        # The earlier rule also required two increases (three distinct values),
+        # so it could not catch a constant series.
+        self.assertLess(len(set(values)), 3)
+
+    def test_job_15193_fails(self):
+        # Result JSON of Slurm job 15193 (tenferro-rs 50438e5d), as recorded on
+        # PR #27. Its per-step rows are not recorded here, so each series is
+        # only the final value (equal to the maximum in every arm).
+        final = {"ours": 34_376_515_584, "torch_native": 27_829_207_040,
+                 "torch_expandable": 27_812_429_824}
+        result = judge(
+            {arm: [final[arm]] for arm in ARMS},
+            dict(ours=33_315, torch_native=27_065, torch_expandable=27_047),
+            dict(ours=0.7985, torch_native=0.8714999999999999, torch_expandable=1.4425),
+            dict(ours=0.9999999997747333, torch_native=0.999999999777379,
+                 torch_expandable=0.999999999777379))
+        self.assertEqual(result["verdict"], "fail")
+        self.assertEqual(result["failures"],
+                         ["reserved_max", "reserved_monotonic_growth", "device_peak"])
 
     def test_job_15198_warm_up_passes(self):
         # Recorded output of Slurm job 15198 (tenferro-rs c5e08e62), verbatim.
@@ -63,6 +110,29 @@ class AcceptanceTest(unittest.TestCase):
         self.assertEqual(trace_ours(trace), [10, 20])
         with self.assertRaisesRegex(ValueError, "incomplete"):
             trace_ours(trace.replace("step 1", "step 2"))
+
+    def test_launcher_exits_nonzero_on_incomplete_trace_or_measurement_error(self):
+        cases = {"incomplete_trace": "CUDA pool trace is incomplete or inconsistent",
+                 "measurement_error": "benchmark exited 1"}
+        for fault, message in cases.items():
+            with self.subTest(fault), TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                benchmark = root / "artensor/tenferro_backend/bench_backends.py"
+                benchmark.parent.mkdir(parents=True)
+                benchmark.write_text(FAKE_BENCHMARK)
+                # run.py starts nvidia-smi through stdbuf; fake that monitor.
+                monitor = root / "stdbuf"
+                monitor.write_text('#!/bin/sh\necho 100\n: > "$FAKE_MONITOR_READY"\n')
+                monitor.chmod(0o755)
+                env = dict(os.environ, PATH=f"{root}{os.pathsep}{os.environ['PATH']}",
+                           FAKE_FAULT=fault, FAKE_MONITOR_READY=str(root / "ready"))
+                result = subprocess.run(
+                    [sys.executable, "-B", str(Path(__file__).with_name("run.py")),
+                     str(root / "artensor"), str(root), "--gpu", "fake"],
+                    env=env, text=True, capture_output=True, timeout=60)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                self.assertNotIn('"verdict"', result.stdout)
 
 
 if __name__ == "__main__":
