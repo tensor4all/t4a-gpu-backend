@@ -343,17 +343,23 @@ fn pooled_foreign_memory_with_stream_and_event_producer_ordering() {
 
     // Event ordering on a second pooled allocation.
     let ptr2 = alloc_pooled_on(&mut runtime, producer_stream, bytes, 7);
+    // SAFETY: the producer stream belongs to the primary context activated
+    // by with_raw. Only the event handle escapes, until finish_producer_stream.
     let event = unsafe {
-        let mut event = std::ptr::null_mut();
-        assert_eq!(
-            sys::cuEventCreate(&mut event, sys::CUevent_flags::CU_EVENT_DEFAULT as u32),
-            sys::CUresult::CUDA_SUCCESS
-        );
-        assert_eq!(
-            sys::cuEventRecord(event, producer_stream as usize as sys::CUstream),
-            sys::CUresult::CUDA_SUCCESS
-        );
-        event as usize as u64
+        runtime
+            .with_raw(Vec::new(), |_| {
+                let mut event = std::ptr::null_mut();
+                assert_eq!(
+                    sys::cuEventCreate(&mut event, sys::CUevent_flags::CU_EVENT_DEFAULT as u32),
+                    sys::CUresult::CUDA_SUCCESS
+                );
+                assert_eq!(
+                    sys::cuEventRecord(event, producer_stream as usize as sys::CUstream),
+                    sys::CUresult::CUDA_SUCCESS
+                );
+                event as usize as u64
+            })
+            .unwrap()
     };
     let (owner2, releases2, errors2) = TrackingOwner::new(ptr2, FreeKind::Async(producer_stream));
     // SAFETY: `ptr2` is live pooled memory in the primary context and `event`
@@ -383,9 +389,8 @@ fn invalid_span_and_context_are_rejected_without_consuming_owner() {
     let (owner, releases, _errors) = TrackingOwner::new(ptr, FreeKind::Sync);
     // SAFETY: `ptr` is valid, but the requested span extends beyond the
     // driver-reported allocation range; pointer queries are safe.
-    let rejected =
-        unsafe { runtime.import_foreign(ptr + 128, 16, 16, ReadyOn::synchronized(), owner) }
-            .expect_err("span outside allocation must be rejected");
+    let rejected = unsafe { runtime.import_foreign(ptr, 144, 16, ReadyOn::synchronized(), owner) }
+        .expect_err("span outside allocation must be rejected");
     assert!(matches!(
         rejected.error,
         t4a_cuda_runtime::ForeignImportError::OutOfRange { .. }

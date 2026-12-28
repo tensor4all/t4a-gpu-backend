@@ -6,10 +6,10 @@
 
 #![cfg(feature = "gpu-tests")]
 
-use t4a_cuda_runtime::{Config, RawResource, Runtime};
+use t4a_cuda_runtime::{CompileRequest, Config, LaunchConfig, Runtime};
 
 #[test]
-fn illegal_address_is_reported_and_contained() {
+fn device_trap_is_reported_and_contained() {
     if std::env::var("T4A_FAULT_CHILD").is_ok() {
         child_fault();
         return;
@@ -18,7 +18,7 @@ fn illegal_address_is_reported_and_contained() {
     let mut child = std::process::Command::new(executable)
         .args([
             "--exact",
-            "illegal_address_is_reported_and_contained",
+            "device_trap_is_reported_and_contained",
             "--nocapture",
         ])
         .env("T4A_FAULT_CHILD", "1")
@@ -43,23 +43,21 @@ fn illegal_address_is_reported_and_contained() {
 
 fn child_fault() {
     let mut runtime = Runtime::open(0, Config::default()).expect("device 0");
-    let buffer = runtime.alloc_zeroed(64, 256).expect("allocation");
-    // SAFETY: this deliberately writes to an unmapped device address through the
-    // runtime's own stream to provoke a real asynchronous fault. The damage is
-    // confined to this child process's context.
-    let outcome = unsafe {
-        runtime.with_raw(vec![RawResource::Buffer(&buffer)], |raw| {
-            let stream = raw.stream();
-            // cuMemsetD8Async on a bogus pointer.
-            cudarc::driver::sys::cuMemsetD8Async(
-                0xdead_0000u64,
-                0,
-                64,
-                stream as usize as *mut cudarc::driver::sys::CUstream_st,
-            )
-        })
-    };
-    assert!(outcome.is_ok(), "admission itself is asynchronous");
+    // Drivers can reject a bogus memset pointer synchronously, before the
+    // stream sees any work. A device trap faults during kernel execution.
+    let request = CompileRequest::new(
+        "fault",
+        r#"extern "C" __global__ void fault() { __trap(); }"#,
+    );
+    let artifact = runtime.compile(&request).unwrap();
+    let function = runtime.bind(&artifact, "fault").unwrap();
+    // SAFETY: this parameterless kernel accesses no memory. Its intentional
+    // device exception is confined to the isolated child process.
+    unsafe {
+        runtime
+            .launch(&function, LaunchConfig::new(1, 1), &[])
+            .expect("enqueue fault kernel");
+    }
     let observed = runtime.synchronize();
     assert!(
         observed.is_err(),
