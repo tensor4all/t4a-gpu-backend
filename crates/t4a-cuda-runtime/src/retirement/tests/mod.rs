@@ -69,3 +69,6 @@ fn capacity(retirement: &Retirement, bytes: usize, records: usize) -> Result<()>
         admission.ensure_capacity(std::ptr::null_mut(), bytes, records)
     })
 }
+
+#[cfg(feature = "gpu-tests")]
+pub(super) mod multi;

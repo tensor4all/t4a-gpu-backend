@@ -21,8 +21,10 @@ Validation status:
 
 - `cargo fmt`, `cargo clippy -D warnings`, `cargo test` (CPU-only), doctests and `cargo doc` pass.
 - The `gpu-tests` suite passes on one physical A100 80GB (driver 580.126.09, CUDA 12.6 toolkit, NVRTC from it).
-- The two-physical-GPU lane (`tests/gpu_multi.rs`) is not run on a one-GPU host; it fails with an explicit
-  message rather than passing silently.
+- Two RTX 3060 GPUs passed runtime isolation, staged copies in both directions (about 2 GiB each)
+  and source-context event checks. The [two-GPU work log](docs/worklogs/2026-12-28-cuda-two-gpu.md)
+  includes commands for the opt-in large transfer and event test. Cross-device fault propagation
+  and a numerical kernel chain remain open under [#4](https://github.com/tensor4all/t4a-gpu-backend/issues/4).
 - `examples/warm_chain.rs` reports warm-chain counters (launches, completion events, pending records) and a
   direct-cudarc submission comparison measured over the same window. Completion events are amortised (one per
   seal, not per launch); the numbers are shared-host indicative, not a paired benchmark.

@@ -345,6 +345,10 @@ impl Witness {
             }
         }
         let _scope = self.ctx.activate()?;
+        #[cfg(all(test, feature = "gpu-tests"))]
+        if tests::multi::hold_query(self) {
+            return Ok(WitnessStatus::Pending);
+        }
         // SAFETY: `event` was created for this context and is owned by `self`.
         match unsafe { drv::event::query(self.event) } {
             Ok(()) => {}
@@ -778,6 +782,8 @@ impl Retirement {
 
     fn record(&self, stream: sys::CUstream) -> Result<sys::CUevent> {
         let event = record_event(stream)?;
+        #[cfg(all(test, feature = "gpu-tests"))]
+        tests::multi::recorded(stream, event);
         self.lock().stats.events_recorded += 1;
         Ok(event)
     }
