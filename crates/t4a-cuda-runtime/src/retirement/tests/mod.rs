@@ -70,5 +70,5 @@ fn capacity(retirement: &Retirement, bytes: usize, records: usize) -> Result<()>
     })
 }
 
-#[cfg(feature = "gpu-tests")]
+#[cfg(feature = "multi-gpu-tests")]
 pub(super) mod multi;

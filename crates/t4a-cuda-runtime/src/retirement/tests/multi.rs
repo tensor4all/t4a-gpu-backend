@@ -29,7 +29,6 @@ pub(in crate::retirement) fn hold_query(witness: &Witness) -> bool {
 }
 
 #[test]
-#[ignore = "requires two physical CUDA devices, run separately from single-device unit tests"]
 fn foreign_witness_under_pressure() {
     let config = Config {
         max_chunk_bytes: 4096,

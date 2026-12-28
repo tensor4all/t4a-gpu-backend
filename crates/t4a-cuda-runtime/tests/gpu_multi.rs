@@ -3,7 +3,7 @@
 //! This target requires two physical GPUs. Run it only on such a host; on a
 //! one-GPU host it fails with an explicit message instead of passing silently.
 
-#![cfg(feature = "gpu-tests")]
+#![cfg(feature = "multi-gpu-tests")]
 
 use t4a_cuda_runtime::{device_count, device_name, Config, CopyRoute, Runtime};
 

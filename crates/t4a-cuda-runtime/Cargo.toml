@@ -16,6 +16,8 @@ default = []
 # Selects tests that require real CUDA hardware. An invoked hardware test on a
 # host without a usable device fails; it never silently passes.
 gpu-tests = []
+# Also select tests requiring two visible CUDA devices.
+multi-gpu-tests = ["gpu-tests"]
 
 [dependencies]
 cudarc = { version = "=0.19.10", default-features = false, features = [
@@ -28,8 +30,7 @@ cudarc = { version = "=0.19.10", default-features = false, features = [
 t4a-caching-core = { path = "../t4a-caching-core", version = "=0.1.1" }
 thiserror = "2"
 
-# Only for the fault-injection integration test, which must provoke a real
-# asynchronous driver failure through the runtime's own stream.
+# Hardware integration tests inspect CUDA contexts and producer streams directly.
 [dev-dependencies]
 cudarc = { version = "=0.19.10", default-features = false, features = [
     "std",
@@ -50,7 +51,7 @@ required-features = ["gpu-tests"]
 [[test]]
 name = "gpu_multi"
 path = "tests/gpu_multi.rs"
-required-features = ["gpu-tests"]
+required-features = ["multi-gpu-tests"]
 
 [[test]]
 name = "gpu_allocator"

@@ -21,7 +21,7 @@ driver 580.196.07, Rust 1.99.1. Both P2P read and write probes reported CNS
   results establish progress and correctness without establishing simultaneous DMA.
   A preliminary 4 GiB plus 13 bytes per direction also matched. The retained test
   uses 2 GiB to leave room for other GPU workloads.
-- **#38**. The separate device test passed. Test-only probes checked the active
+- **#38**. The multi-device unit test passed. Test-only probes checked the active
   context at source queries during staging pressure and identified the last source
   event. Forcing that witness to remain pending kept the transfer incomplete and
   staging live. Releasing it allowed real driver queries to complete and restored
@@ -36,10 +36,20 @@ The results cover successful execution and a pending witness. Cross-device failu
 
 Expose NVRTC and its builtins on the loader path. Allow more than 4 GiB free on
 each GPU and more than 2 GiB of host memory for the large case. Use an external
-deadline to catch stalls. The unit test is opt-in so single-device unit suites
-can still run.
+deadline to catch stalls. The `multi-gpu-tests` feature includes `gpu-tests` and adds the
+event unit test and the two-device integration target. Only the 2 GiB case needs
+explicit selection within that target.
+
+With one device visible the single-device suite passed and explicitly selecting
+the two-device copy test failed with the expected device-count message. Both
+normal suites passed on this host after correcting three single-device fixtures.
+The driver rejected the invalid memset pointer synchronously, so a device trap
+now exercises asynchronous failure in the child process. The foreign import
+checks record events under the producer context and pass an oversized span
+starting at a valid allocation address.
 
 ```sh
-timeout 120s cargo test --locked --release -p t4a-cuda-runtime --features gpu-tests --test gpu_multi -- --include-ignored --nocapture --test-threads=1
-timeout 60s cargo test --locked -p t4a-cuda-runtime --features gpu-tests --lib foreign_witness_under_pressure -- --ignored --nocapture
+timeout 120s cargo test --locked --release -p t4a-cuda-runtime --features multi-gpu-tests --test gpu_multi -- --include-ignored --nocapture --test-threads=1
+CUDA_VISIBLE_DEVICES=0 timeout 180s cargo test --locked -p t4a-cuda-runtime --features gpu-tests --no-fail-fast
+CUDA_VISIBLE_DEVICES=0,1 timeout 180s cargo test --locked -p t4a-cuda-runtime --features multi-gpu-tests --no-fail-fast
 ```
