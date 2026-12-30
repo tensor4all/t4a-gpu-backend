@@ -2,6 +2,7 @@
 members = [
     "crates/t4a-caching-core",
     "crates/t4a-cuda-runtime",
+    "crates/t4a-cufft-sys",
     "crates/t4a-metal-sys",
     "crates/t4a-metal-runtime",
     "crates/t4a-hip-sys",

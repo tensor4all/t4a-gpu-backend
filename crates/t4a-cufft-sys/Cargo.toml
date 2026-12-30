@@ -1,0 +1,13 @@
+[package]
+name = "t4a-cufft-sys"
+version = "0.1.0"
+publish = false
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "Runtime-loaded raw bindings to NVIDIA cuFFT"
+
+[dependencies]
+libloading = "0.8"

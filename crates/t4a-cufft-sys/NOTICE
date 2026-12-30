@@ -1,0 +1,7 @@
+The cuFFT bindings and plan descriptor are adapted from tenferro-sci-rs,
+with additions from the tenferro-rs redesign/one-route derivative.
+Both sources are licensed MIT OR Apache-2.0; see the license texts at the
+repository root.
+
+Copyright (c) 2026 Hiroshi Shinaoka and tenferro-sci-rs contributors
+Copyright (c) 2026 Hiroshi Shinaoka and tenferro-rs contributors
