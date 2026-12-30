@@ -137,6 +137,87 @@ fn injected_source_back_wait_failure_quarantines_the_source() {
 }
 
 #[cfg(feature = "gpu-tests")]
+fn held_destination_read_keeps_source_allocation(
+    mut source_runtime: crate::Runtime,
+    mut destination: crate::Runtime,
+    allocator: Option<&std::sync::Arc<crate::CachingAllocator>>,
+) {
+    use crate::retirement::{arm_fault, disarm_fault, FaultPoint};
+
+    let payload: Vec<u8> = (0..1024u32).map(|value| value as u8).collect();
+    let source = source_runtime.upload(&payload).unwrap();
+    let source_ptr: u64 = source.device_ptr();
+    let source_stream = source_runtime.stream_id().unwrap();
+    let used_before = source_runtime.stats().pool_used_bytes;
+    assert!(
+        used_before > 0,
+        "the source allocation must be accounted for"
+    );
+
+    // The fault is injected after the destination copy was enqueued and before
+    // the source stream waits on it: the destination read is still pending and
+    // the source runtime becomes broken.
+    arm_fault(FaultPoint::BeforeSourceBackWait);
+    let outcome = destination.copy_between(&mut source_runtime, &source);
+    disarm_fault();
+    assert!(outcome.is_err(), "the injected fault must be reported");
+    assert_eq!(source_runtime.stats().pool_used_bytes, used_before);
+
+    // Drop the source buffer and synchronize only the source stream. The
+    // destination stream is never synchronized, so its read may still be
+    // pending; the quarantined allocation must stay live and unreusable.
+    drop(source);
+    {
+        let holder = crate::context::ContextHolder::open(0).unwrap();
+        let _scope = holder.activate().unwrap();
+        // SAFETY: the stream belongs to the activated primary context of device 0.
+        unsafe {
+            cudarc::driver::result::stream::synchronize(
+                source_stream as usize as cudarc::driver::sys::CUstream,
+            )
+        }
+        .expect("synchronizing the source stream alone must succeed");
+    }
+    assert_eq!(
+        source_runtime.stats().pool_used_bytes,
+        used_before,
+        "the quarantined source allocation must not be freed by synchronizing the source alone"
+    );
+
+    if let Some(allocator) = allocator {
+        // A same-size allocation on the source stream must not hand the
+        // quarantined block out again.
+        let probe = allocator.malloc(payload.len(), source_stream).unwrap();
+        assert_ne!(
+            probe, source_ptr,
+            "the quarantined source block must not be handed out again"
+        );
+        allocator.free_ptr(probe).unwrap();
+    }
+}
+
+#[cfg(feature = "gpu-tests")]
+#[test]
+fn held_destination_read_keeps_quarantined_source_allocation_pool() {
+    let config = crate::Config::default();
+    let source_runtime = crate::Runtime::open(0, config.clone()).unwrap();
+    let destination = crate::Runtime::open(0, config).unwrap();
+    held_destination_read_keeps_source_allocation(source_runtime, destination, None);
+}
+
+#[cfg(feature = "gpu-tests")]
+#[test]
+fn held_destination_read_keeps_quarantined_source_allocation_vmm() {
+    let allocator = crate::CachingAllocator::new(0).unwrap();
+    let hook: std::sync::Arc<dyn crate::DeviceAllocator> = allocator.clone();
+    let config = crate::Config::default();
+    let source_runtime =
+        crate::Runtime::open_with_allocator(0, config.clone(), hook.clone()).unwrap();
+    let destination = crate::Runtime::open_with_allocator(0, config, hook).unwrap();
+    held_destination_read_keeps_source_allocation(source_runtime, destination, Some(&allocator));
+}
+
+#[cfg(feature = "gpu-tests")]
 #[test]
 fn source_mutation_after_upload_does_not_reach_the_device() {
     let mut runtime = crate::Runtime::open(0, crate::Config::default()).unwrap();
