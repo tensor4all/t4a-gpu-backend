@@ -350,7 +350,10 @@ impl Witness {
             return Ok(WitnessStatus::Pending);
         }
         // SAFETY: `event` was created for this context and is owned by `self`.
-        match unsafe { drv::event::query(self.event) } {
+        let result = unsafe { drv::event::query(self.event) };
+        #[cfg(all(test, feature = "multi-gpu-tests"))]
+        let result = tests::multi::inject_query_failure(self, result);
+        match result {
             Ok(()) => {}
             Err(error) if error.0 == sys::CUresult::CUDA_ERROR_NOT_READY => {
                 return Ok(WitnessStatus::Pending)
