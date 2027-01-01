@@ -75,6 +75,6 @@ pub use foreign::{
 pub use kernel::{Arg, BoundFunction, LaunchConfig, Pod, MAX_PARAMETER_ALIGN};
 pub use memory::{Buffer, Config, Stats, UninitBuffer};
 pub use raw::{RawResource, RawScope};
-pub use retirement::RetirementStats;
+pub use retirement::{RetirementStats, StagingRelease};
 pub use runtime::Runtime;
 pub use transfer::{Completion, CopyRoute, PendingDownload, PinnedHostBuffer};

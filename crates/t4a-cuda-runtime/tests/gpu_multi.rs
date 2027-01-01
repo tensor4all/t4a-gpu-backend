@@ -5,7 +5,7 @@
 
 #![cfg(feature = "multi-gpu-tests")]
 
-use t4a_cuda_runtime::{device_count, device_name, Config, CopyRoute, Runtime};
+use t4a_cuda_runtime::{device_count, device_name, Config, CopyRoute, Runtime, StagingRelease};
 
 #[test]
 fn staged_copy_between_two_physical_gpus() {
@@ -87,6 +87,40 @@ fn check_pattern(
     for (i, part) in data.chunks(8).enumerate() {
         assert_eq!(part, &pattern(i, seed)[..part.len()], "word {i}");
     }
+}
+
+#[test]
+fn free_idle_staging_releases_after_two_gpu_copy() {
+    let config = Config {
+        max_chunk_bytes: 4096,
+        pending_host_budget: 8192,
+        ..Config::default()
+    };
+    let mut src = Runtime::open(0, config.clone()).expect("device 0");
+    let mut dst = Runtime::open(1, config).expect("device 1");
+    let bytes = 32781;
+    let source = upload_pattern(&mut src, bytes, 42);
+    let (_first, mut completion, route) = dst.copy_between(&mut src, &source).unwrap();
+    assert_eq!(route, CopyRoute::Staged);
+    completion.wait().unwrap();
+
+    let before = dst.stats();
+    assert!(before.idle_pinned_bytes > 0 && before.retirement.idle_chunks > 0);
+    let release = dst.free_idle_staging().unwrap();
+    assert!(release.freed_bytes >= before.idle_pinned_bytes);
+    assert!(release.freed_chunks >= before.retirement.idle_chunks);
+    assert_eq!((release.remaining_bytes, release.remaining_chunks), (0, 0));
+    let after = dst.stats();
+    assert_eq!(
+        (after.idle_pinned_bytes, after.retirement.idle_chunks),
+        (0, 0)
+    );
+    assert_eq!(dst.free_idle_staging().unwrap(), StagingRelease::default());
+
+    let (second, mut completion, route) = dst.copy_between(&mut src, &source).unwrap();
+    assert_eq!(route, CopyRoute::Staged);
+    completion.wait().unwrap();
+    check_pattern(&mut dst, &second, bytes, 42);
 }
 
 fn opposing_copies(chunk: usize, bytes: usize) {

@@ -22,3 +22,16 @@ fn closed_runtime_reports_closed() {
     assert_eq!(runtime.stats().domain_id, 0);
     assert_ne!(domain_id, 0);
 }
+
+#[test]
+fn free_idle_staging_reports_closed_without_cuda() {
+    let mut runtime = Runtime {
+        ordinal: 0,
+        config: Config::default(),
+        domain: None,
+        artifacts: ArtifactCache::new(0, 0),
+        modules: ModuleCache::new(0, 0),
+        _not_sync: std::marker::PhantomData,
+    };
+    assert!(matches!(runtime.free_idle_staging(), Err(Error::Closed)));
+}

@@ -20,6 +20,7 @@ use crate::foreign::{
 use crate::kernel::{self, Arg, BoundFunction, LaunchConfig, ModuleCache};
 use crate::memory::{Alloc, Buffer, Config, Domain, Stats, UninitBuffer};
 use crate::raw::{self, RawResource, RawScope};
+use crate::retirement::StagingRelease;
 use crate::transfer::{self, Completion, CopyRoute, PendingDownload, PinnedHostBuffer};
 
 /// A CUDA execution owner.
@@ -316,6 +317,43 @@ impl Runtime {
     /// [`Error::Async`] or [`Error::Broken`] when submitted work failed.
     pub fn observe(&mut self) -> Result<()> {
         self.domain()?.observe()
+    }
+
+    /// Settle completed staging epochs without blocking and free all idle pinned host staging chunks.
+    ///
+    /// A chunk remains in flight until its local event and all upstream
+    /// witnesses have completed. Completed downloads are copied into their
+    /// result slots before release. The counts exclude keepalives. If a query
+    /// fails, the runtime retains all staging and marks the domain broken.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Closed`] after [`Runtime::close`], [`Error::Broken`] for
+    /// an already broken domain, [`Error::Async`] if an event or witness reports
+    /// failure, or [`Error::Driver`] if a CUDA context cannot be activated.
+    ///
+    /// # Examples
+    ///
+    /// To release all staging, wait for transfers first. Calling this helper
+    /// requires a CUDA runtime.
+    ///
+    /// ```
+    /// use t4a_cuda_runtime::{Result, Runtime};
+    ///
+    /// fn finish_transfers(runtime: &mut Runtime) -> Result<usize> {
+    ///     runtime.synchronize()?;
+    ///     let release = runtime.free_idle_staging()?;
+    ///     assert_eq!(release.remaining_chunks, 0);
+    ///     Ok(release.freed_bytes)
+    /// }
+    /// ```
+    pub fn free_idle_staging(&mut self) -> Result<StagingRelease> {
+        let domain = self.domain()?;
+        if let Some(detail) = domain.broken() {
+            return Err(Error::Broken { detail });
+        }
+        let _scope = domain.scope()?;
+        domain.retirement().free_idle_staging()
     }
 
     /// Record a completion checkpoint on this runtime's stream.

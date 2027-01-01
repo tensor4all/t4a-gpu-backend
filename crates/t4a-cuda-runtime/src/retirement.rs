@@ -70,6 +70,29 @@ pub struct RetirementStats {
     pub abandoned_chunks: u64,
 }
 
+/// Result of freeing idle pinned host staging memory.
+///
+/// # Examples
+///
+/// ```
+/// use t4a_cuda_runtime::StagingRelease;
+///
+/// let empty = StagingRelease::default();
+/// assert_eq!((empty.freed_bytes, empty.freed_chunks), (0, 0));
+/// assert_eq!((empty.remaining_bytes, empty.remaining_chunks), (0, 0));
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StagingRelease {
+    /// Pinned bytes freed by this call (pre-existing idle plus chunks settled during this call).
+    pub freed_bytes: usize,
+    /// Number of staging chunks freed by this call.
+    pub freed_chunks: usize,
+    /// Staging bytes still held by in-flight epochs after this call (excludes keepalives).
+    pub remaining_bytes: usize,
+    /// Number of staging chunks still held by in-flight epochs after this call.
+    pub remaining_chunks: usize,
+}
+
 /// Narrow post-enqueue injection point for deterministic failure tests.
 ///
 /// Compiled only under `cfg(test)`; production builds always return `Ok`.
@@ -145,6 +168,8 @@ pub(crate) struct PinnedChunk {
     ptr: *mut u8,
     len: usize,
     holder: Arc<ContextHolder>,
+    #[cfg(test)]
+    recording: Option<tests::RecordingAllocation>,
 }
 
 // SAFETY: the chunk is pinned host memory with no thread affinity. Every CUDA
@@ -162,6 +187,8 @@ impl PinnedChunk {
             ptr,
             len,
             holder: Arc::clone(holder),
+            #[cfg(test)]
+            recording: None,
         })
     }
 
@@ -176,6 +203,10 @@ impl PinnedChunk {
 
 impl Drop for PinnedChunk {
     fn drop(&mut self) {
+        #[cfg(test)]
+        if self.recording.is_some() {
+            return; // The recording allocation owns the host storage.
+        }
         if self.ptr.is_null() {
             return;
         }
@@ -234,9 +265,45 @@ pub(crate) enum Lease {
     Keepalive(#[allow(dead_code)] Box<dyn Any + Send>),
 }
 
+/// A non-owning event handle. Its epoch or witness owns destruction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Event {
+    Cuda(sys::CUevent),
+    #[cfg(test)]
+    Stub(tests::Status),
+}
+
+impl Event {
+    fn query(self) -> std::result::Result<bool, String> {
+        let event = match self {
+            Self::Cuda(event) => event,
+            #[cfg(test)]
+            Self::Stub(status) => return status.query(),
+        };
+        // SAFETY: the epoch or witness is live with its context active.
+        match unsafe { drv::event::query(event) } {
+            Ok(()) => Ok(true),
+            Err(error) if error.0 == sys::CUresult::CUDA_ERROR_NOT_READY => Ok(false),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    fn destroy(self) {
+        let event = match self {
+            Self::Cuda(event) => event,
+            #[cfg(test)]
+            Self::Stub(_) => return,
+        };
+        // SAFETY: called only by the owner with the event's context active.
+        unsafe {
+            let _ = drv::event::destroy(event);
+        }
+    }
+}
+
 /// A sealed completion boundary on one stream.
 struct Epoch {
-    event: sys::CUevent,
+    event: Event,
     leases: Vec<Lease>,
     witnesses: Vec<Arc<Witness>>,
     bytes: usize,
@@ -268,7 +335,7 @@ struct State {
 /// C` also observes `A`.
 pub(crate) struct Witness {
     ctx: Arc<ContextHolder>,
-    event: sys::CUevent,
+    event: Event,
     label: String,
     upstream: Mutex<Vec<Arc<Witness>>>,
     /// Terminal observation: `Some(None)` = confirmed, `Some(Some(msg))` = failed.
@@ -296,7 +363,7 @@ impl Witness {
     ) -> Arc<Self> {
         Arc::new(Self {
             ctx: Arc::clone(ctx),
-            event,
+            event: Event::Cuda(event),
             label: label.into(),
             upstream: Mutex::new(upstream),
             terminal: Mutex::new(None),
@@ -349,15 +416,12 @@ impl Witness {
         if tests::multi::hold_query(self) {
             return Ok(WitnessStatus::Pending);
         }
-        // SAFETY: `event` was created for this context and is owned by `self`.
-        let result = unsafe { drv::event::query(self.event) };
+        let result = self.event.query();
         #[cfg(all(test, feature = "multi-gpu-tests"))]
         let result = tests::multi::inject_query_failure(self, result);
         match result {
-            Ok(()) => {}
-            Err(error) if error.0 == sys::CUresult::CUDA_ERROR_NOT_READY => {
-                return Ok(WitnessStatus::Pending)
-            }
+            Ok(true) => {}
+            Ok(false) => return Ok(WitnessStatus::Pending),
             Err(error) => {
                 let error = Error::Async {
                     detail: format!("source-context witness `{}`: {error}", self.label),
@@ -391,9 +455,7 @@ impl Drop for Witness {
         // SAFETY: the event is owned here and was created for this context. A
         // failure to activate leaks the handle rather than acting on a stale one.
         if let Ok(_scope) = self.ctx.activate() {
-            unsafe {
-                let _ = drv::event::destroy(self.event);
-            }
+            self.event.destroy();
         }
     }
 }
@@ -588,6 +650,10 @@ impl Retirement {
 
     /// Reclaim at most one completed epoch. Requires the operation lock.
     fn settle_one_locked(&self) -> Result<bool> {
+        self.settle_front_locked(|chunk| self.recycle_chunk(chunk))
+    }
+
+    fn settle_front_locked(&self, mut on_chunk: impl FnMut(PinnedChunk)) -> Result<bool> {
         let (event, witnesses) = {
             let state = self.lock();
             match state.epochs.front() {
@@ -605,10 +671,9 @@ impl Retirement {
                 }
             }
         }
-        // SAFETY: called with the domain context active.
-        match unsafe { drv::event::query(event) } {
-            Ok(()) => {}
-            Err(error) if error.0 == sys::CUresult::CUDA_ERROR_NOT_READY => return Ok(false),
+        match event.query() {
+            Ok(true) => {}
+            Ok(false) => return Ok(false),
             Err(error) => {
                 let error = Error::Async {
                     detail: format!("retirement epoch: {error}"),
@@ -630,15 +695,76 @@ impl Retirement {
             epoch
         };
         if let Some(epoch) = epoch {
-            // SAFETY: the event captured all leases; completion was observed.
-            unsafe {
-                let _ = drv::event::destroy(epoch.event);
-            }
+            epoch.event.destroy();
             for lease in epoch.leases {
-                self.settle_lease(lease);
+                Self::settle_lease(lease, &mut on_chunk);
             }
         }
         Ok(true)
+    }
+
+    /// Visit every sealed epoch once. Pending witnesses can hold an earlier
+    /// epoch even when later, independent transfers have completed.
+    fn settle_all_locked(&self, settled: &mut Vec<PinnedChunk>) -> Result<()> {
+        let count = self.lock().epochs.len();
+        let mut pending = 0;
+        for _ in 0..count {
+            match self.settle_front_locked(|chunk| settled.push(chunk)) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.lock().epochs.rotate_left(1);
+                    pending += 1;
+                }
+                Err(error) => {
+                    // Restore the pending prefix ahead of the unqueried tail.
+                    self.lock().epochs.rotate_right(pending);
+                    return Err(error);
+                }
+            }
+        }
+        self.prune_frontiers_locked()?;
+        Ok(())
+    }
+
+    pub(crate) fn free_idle_staging(&self) -> Result<StagingRelease> {
+        self.check_reentry()?;
+        let _operation = self.lock_operation();
+        self.lock().check_healthy()?;
+
+        // Bypass the recycle limit so even an over-budget chunk stays owned
+        // until every query succeeds and contributes to the release total.
+        let mut settled = Vec::new();
+        let result = self.settle_all_locked(&mut settled);
+        let mut state = self.lock();
+        if let Err(error) = result.and_then(|_| state.check_healthy()) {
+            // A concurrent failure can also break the domain during this pass.
+            // Retain even the excess over the idle limit on a broken domain.
+            state.idle_bytes += settled.iter().map(PinnedChunk::len).sum::<usize>();
+            state.idle.append(&mut settled);
+            state.stats.idle_pinned_bytes = state.idle_bytes;
+            state.stats.idle_chunks = state.idle.len();
+            return Err(error);
+        }
+
+        let mut to_free = std::mem::take(&mut state.idle);
+        state.idle_bytes = 0;
+        state.stats.idle_pinned_bytes = 0;
+        state.stats.idle_chunks = 0;
+        let mut release = StagingRelease::default();
+        for epoch in &state.epochs {
+            for lease in &epoch.leases {
+                if let Lease::Chunk { chunk, .. } = lease {
+                    release.remaining_bytes += chunk.len();
+                    release.remaining_chunks += 1;
+                }
+            }
+        }
+        drop(state);
+        to_free.append(&mut settled);
+        release.freed_bytes = to_free.iter().map(PinnedChunk::len).sum();
+        release.freed_chunks = to_free.len();
+        drop(to_free);
+        Ok(release)
     }
 
     /// Prune producer frontiers whose dependencies completed. Requires the
@@ -662,7 +788,7 @@ impl Retirement {
         Ok(progress)
     }
 
-    fn settle_lease(&self, lease: Lease) {
+    fn settle_lease(lease: Lease, on_chunk: &mut impl FnMut(PinnedChunk)) {
         match lease {
             Lease::Chunk { chunk, download } => {
                 if let Some(target) = download {
@@ -684,7 +810,7 @@ impl Retirement {
                         }
                     }
                 }
-                self.recycle_chunk(chunk);
+                on_chunk(chunk);
             }
             Lease::Keepalive(_) => {}
         }
@@ -754,7 +880,7 @@ impl Retirement {
         let mut state = self.lock();
         state.pending_bytes += bytes;
         state.epochs.push_back(Epoch {
-            event,
+            event: Event::Cuda(event),
             leases: vec![Lease::Chunk { chunk, download }],
             witnesses,
             bytes,
@@ -807,7 +933,7 @@ impl Retirement {
         let mut state = self.lock();
         let open = std::mem::take(&mut state.open);
         state.epochs.push_back(Epoch {
-            event,
+            event: Event::Cuda(event),
             leases: open.leases,
             witnesses: open.witnesses,
             bytes: open.bytes,
@@ -835,13 +961,8 @@ impl Retirement {
         while self.settle_one_locked()? {}
         self.prune_frontiers_locked()?;
         let state = self.lock();
-        if let Some(detail) = &state.broken {
-            // A failure that was already recorded (for example by a failed Drop)
-            // is reported once observation reaches this boundary.
-            return Err(Error::Broken {
-                detail: detail.clone(),
-            });
-        }
+        // Report failures already recorded, for example by a failed Drop.
+        state.check_healthy()?;
         Ok(state.frontiers.is_empty())
     }
 
@@ -902,6 +1023,15 @@ impl Retirement {
 }
 
 impl State {
+    fn check_healthy(&self) -> Result<()> {
+        match &self.broken {
+            Some(detail) => Err(Error::Broken {
+                detail: detail.clone(),
+            }),
+            None => Ok(()),
+        }
+    }
+
     fn pending_records(&self) -> usize {
         self.epochs.len() + self.open.leases.len() + self.frontiers.len()
     }
