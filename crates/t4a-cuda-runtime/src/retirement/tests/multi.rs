@@ -96,3 +96,20 @@ fn foreign_witness_under_pressure() {
     );
     assert_eq!(dst.download(&out).unwrap().wait().unwrap(), payload);
 }
+
+mod faults;
+
+thread_local! {
+    static FAIL_LAST: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(in crate::retirement) fn inject_query_failure(
+    witness: &Witness,
+    result: std::result::Result<bool, String>,
+) -> std::result::Result<bool, String> {
+    if FAIL_LAST.get() && witness.event == Event::Cuda(LAST.get()) {
+        FAIL_LAST.set(false);
+        return Err(drv::DriverError(sys::CUresult::CUDA_ERROR_LAUNCH_FAILED).to_string());
+    }
+    result
+}

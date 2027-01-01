@@ -416,7 +416,10 @@ impl Witness {
         if tests::multi::hold_query(self) {
             return Ok(WitnessStatus::Pending);
         }
-        match self.event.query() {
+        let result = self.event.query();
+        #[cfg(all(test, feature = "multi-gpu-tests"))]
+        let result = tests::multi::inject_query_failure(self, result);
+        match result {
             Ok(true) => {}
             Ok(false) => return Ok(WitnessStatus::Pending),
             Err(error) => {

@@ -234,3 +234,58 @@ fn distinct_devices_keep_resources_independent() {
     }
     assert_eq!(b.download(&buffer).unwrap().wait().unwrap(), [123]);
 }
+
+#[test]
+fn kernels_consume_staged_results_across_devices() {
+    use t4a_cuda_runtime::{Arg, CompileRequest, LaunchConfig};
+
+    const N: u32 = 65_549;
+    let mut a = Runtime::open(0, Config::default()).unwrap();
+    let mut b = Runtime::open(1, Config::default()).unwrap();
+    let request = CompileRequest::new(
+        "chain",
+        r#"
+        extern "C" __global__ void produce(unsigned *p, unsigned n) {
+            unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+            if (i < n) p[i] = 3 * i + 7;
+        }
+        extern "C" __global__ void consume(unsigned *p, unsigned n) {
+            unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+            if (i < n) p[i] = 5 * p[i] - i;
+        }
+    "#,
+    );
+    let module = a.compile(&request).unwrap();
+    let produce = a.bind(&module, "produce").unwrap();
+    let module = b.compile(&request).unwrap();
+    let consume = b.bind(&module, "consume").unwrap();
+    let data = a.alloc_zeroed(N as usize * 4, 256).unwrap();
+    let grid = LaunchConfig::new(N.div_ceil(256), 256);
+    // SAFETY: each guarded thread writes one distinct aligned u32 in the N-word allocation.
+    unsafe {
+        a.launch(&produce, grid, &[Arg::DevicePtr(&data), Arg::U32(N)])
+            .unwrap();
+    }
+    let (middle, ab, forward) = b.copy_between(&mut a, &data).unwrap();
+    drop((data, ab, produce));
+    // SAFETY: the same bounds hold for the staged copy. B's stream orders
+    // each in-place read and update after the incoming copy.
+    unsafe {
+        b.launch(&consume, grid, &[Arg::DevicePtr(&middle), Arg::U32(N)])
+            .unwrap();
+    }
+    let (out, ba, reverse) = a.copy_between(&mut b, &middle).unwrap();
+    drop((middle, ba, consume));
+    assert_eq!((forward, reverse), (CopyRoute::Staged, CopyRoute::Staged));
+
+    let bytes = a.download(&out).unwrap().wait().unwrap();
+    assert_eq!(bytes.len(), N as usize * 4);
+    // Independent closed form, exact in u32 throughout this range.
+    for (i, word) in bytes.chunks_exact(4).enumerate() {
+        assert_eq!(
+            u32::from_le_bytes(word.try_into().unwrap()),
+            14 * i as u32 + 35,
+            "element {i}"
+        );
+    }
+}
